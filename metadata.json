@@ -1,0 +1,8 @@
+{
+  "name": "Le temple du savoir",
+  "description": "Application interactive pour apprendre. CMaths,esprit critique, et sciences, avec des défis ludiques quotidiens.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,74 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "URL HTTPS du serveur backend (laisser vide pour utiliser l'URL par défaut)"
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Compiler l'APK Android (Gratuit)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le code source
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configurer Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Installer les dépendances npm
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Compiler le frontend web (Vite)
+        env:
+          INPUT_SERVER_URL: ${{ github.event.inputs.server_url }}
+          VAR_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+        run: |
+          if [ -n "$INPUT_SERVER_URL" ]; then
+            export VITE_SERVER_URL="$INPUT_SERVER_URL"
+          elif [ -n "$VAR_SERVER_URL" ]; then
+            export VITE_SERVER_URL="$VAR_SERVER_URL"
+          fi
+          npm run build
+
+      - name: Synchroniser Capacitor Android
+        run: npx cap sync android
+
+      - name: Compiler l'APK Debug avec Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publier l'APK téléchargeable
+        uses: actions/upload-artifact@v4
+        with:
+          name: SAPIENS-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

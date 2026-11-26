@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Le temple du savoir</string>
+    <string name="title_activity_main">Le temple du savoir</string>
+    <string name="package_name">com.sapiens.temple</string>
+    <string name="custom_url_scheme">com.sapiens.temple</string>
+</resources>

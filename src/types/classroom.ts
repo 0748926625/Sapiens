@@ -16,11 +16,36 @@ export interface ClassroomGroup {
   createdAt: number;
 }
 
+export interface BoardDrawingPoint {
+  x: number;
+  y: number;
+}
+
+export type BoardDrawingKind = 'freehand' | 'line' | 'arrow' | 'rect' | 'circle' | 'triangle';
+
+export interface BoardDrawingStroke {
+  id: string;
+  kind?: BoardDrawingKind;
+  points: BoardDrawingPoint[];
+  color: string;
+  width: number;
+}
+
+export interface BoardPage {
+  id: string;
+  title: string;
+  imageData: string;
+  postedAt: number;
+  drawings?: BoardDrawingStroke[];
+}
+
 export interface BoardExercise {
   id: string;
   title: string;
   imageData: string;
   postedAt: number;
+  pages?: BoardPage[];
+  activePageIndex?: number;
   visibility?: BoardVisibility;
   targetGroupId?: string | null;
   targetGroupName?: string | null;
@@ -64,6 +89,10 @@ export interface ClassroomParticipant {
   screenChangedAt?: number;
   screenAwayCount?: number;
   lastPresenceAckAt?: number | null;
+  lastSeenAt?: number;
+  handRaisedCount?: number;
+  handQuestionsHistory?: string[];
+  spokeInClass?: boolean;
 }
 
 export interface ClassroomPresenceCheck {
@@ -118,46 +147,68 @@ export interface OpenClassroomSummary {
   plannedDurationMin: number | null;
 }
 
-export type QuizQuestionType = 'qcm' | 'true_false' | 'multiple_select' | 'fill_click';
-
-export type QuizStatus = 'active' | 'revealed';
-
-export interface QuizQuestion {
+export interface BoardLatexBlock {
   id: string;
-  type: QuizQuestionType;
-  prompt: string;
-  options: string[];
-  correctIndices?: number[];
-  explanation?: string;
-  points: number;
+  latex: string;
+  updatedAt: number;
+  drawings?: BoardDrawingStroke[];
 }
 
-export interface ClassroomQuiz {
+export type VisualSymbolId =
+  | 'house-blue'
+  | 'house-red'
+  | 'house-yellow'
+  | 'house-purple'
+  | 'house-green'
+  | 'house-orange'
+  | 'star-gold'
+  | 'circle-sky'
+  | 'square-emerald'
+  | 'triangle-rose'
+  | 'apple-red'
+  | 'diamond-violet'
+  | 'book-teal'
+  | 'heart-pink'
+  | 'sun-amber'
+  | 'cube-indigo';
+
+export type VisualBoardTheme = 'slate' | 'chalk-green' | 'light';
+
+export interface VisualExpressionToken {
   id: string;
+  kind: 'symbol' | 'math';
+  symbol?: VisualSymbolId;
+  text?: string; // e.g. 'x', '2', '3', 'a', 'y'
+}
+
+export interface VisualExpressionFactor {
+  id: string;
+  wrappedInParens: boolean;
+  showTimesBefore?: boolean;
+  innerOp?: '+' | '-' | '×' | 'none';
+  items: VisualExpressionToken[];
+}
+
+export interface VisualExpressionTerm {
+  id: string;
+  sign: '+' | '-';
+  factors: VisualExpressionFactor[];
+}
+
+export type BoardVideoKind = 'uploaded' | 'external' | 'youtube' | 'camera';
+
+export interface BoardVideoState {
+  id: string;
+  kind: BoardVideoKind;
   title: string;
-  sourceDocName?: string;
-  visibility: BoardVisibility;
-  targetGroupId?: string | null;
-  targetGroupName?: string | null;
-  targetStudentId?: string | null;
-  targetStudentName?: string | null;
-  status: QuizStatus;
-  immediateFeedback: boolean;
-  publishedAt: number;
-  questions: QuizQuestion[];
-}
-
-export interface QuizAttempt {
-  studentId: string;
-  studentName: string;
-  groupId?: string | null;
-  groupName?: string | null;
-  quizId: string;
-  answers: Record<string, number[]>;
-  submittedAt: number;
-  score: number;
-  maxScore: number;
-  questionResults?: Record<string, boolean>;
+  url?: string;
+  youtubeId?: string;
+  playing: boolean;
+  currentTime: number;
+  playbackRate?: number;
+  updatedAt: number;
+  facingMode?: 'user' | 'environment';
+  mirrored?: boolean;
 }
 
 export interface ClassroomState {
@@ -166,11 +217,13 @@ export interface ClassroomState {
   isOpen: boolean;
   scheduledStartAt: number | null;
   plannedDurationMin: number | null;
+  createdAt?: number;
   teacherId: string;
   teacherName: string;
   teacherCodeId?: string | null;
   teacherPin?: string; // Included only for verified teacher
   allowStudentRecording?: boolean;
+  freeMic?: boolean;
   presenceCheck?: ClassroomPresenceCheck | null;
   groups: ClassroomGroup[];
   exercise: BoardExercise | null;
@@ -178,12 +231,8 @@ export interface ClassroomState {
   groupExercises: Record<string, BoardExercise>; // For teacher: all sub-group boards by groupId
   privateExercise: BoardExercise | null; // For student: their own private board
   privateExercises: Record<string, BoardExercise>; // For teacher: all private boards by studentId
-  quiz: ClassroomQuiz | null; // Public quiz for whole class
-  groupQuiz: ClassroomQuiz | null; // For student: their assigned sub-group's quiz
-  groupQuizzes: Record<string, ClassroomQuiz>; // For teacher: all sub-group quizzes by groupId
-  privateQuiz: ClassroomQuiz | null; // For student: their own private quiz
-  privateQuizzes: Record<string, ClassroomQuiz>; // For teacher: all private quizzes by studentId
-  quizAttempts: QuizAttempt[]; // For teacher: all attempts; for student: own attempts only
+  boardLatexBlocks?: BoardLatexBlock[];
+  boardVideo?: BoardVideoState | null;
   timer: ClassroomTimer;
   participants: ClassroomParticipant[];
   submissions: StudentSubmission[];
@@ -199,12 +248,25 @@ export type ClassServerMessage =
       participantId: string;
       role: ClassroomRole;
       claimTicket?: string;
+      ratingTicket?: string;
+      teacherMediaToken?: string;
+      courseTitle?: string;
+      teacherName?: string;
+      teacherCodeId?: string | null;
     }
   | { type: 'class:open_list'; classrooms: OpenClassroomSummary[] }
   | { type: 'class:state'; room: ClassroomState }
   | { type: 'class:error'; message: string }
   | { type: 'class:toast'; message: string; tone?: 'info' | 'success' | 'danger' }
-  | { type: 'class:closed'; message: string }
+  | {
+      type: 'class:closed';
+      message: string;
+      roomCode?: string;
+      courseTitle?: string;
+      teacherName?: string;
+      teacherCodeId?: string | null;
+      ratingTicket?: string;
+    }
   | {
       type: 'class:rtc_signal';
       fromId: string;
@@ -214,5 +276,23 @@ export type ClassServerMessage =
   | {
       type: 'class:rtc_reset';
       participantId: string;
+    }
+  | {
+      type: 'class:audio_pcm';
+      fromId: string;
+      fromName: string;
+      sampleRate: number;
+      pcmBase64: string;
+    }
+  | {
+      type: 'class:video_signal';
+      fromId: string;
+      fromName: string;
+      signal: RtcSignalPayload;
+    }
+  | {
+      type: 'class:camera_frame';
+      fromId: string;
+      frameData: string;
     };
 

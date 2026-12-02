@@ -10,26 +10,33 @@ import {
   GraduationCap,
   KeyRound,
   Lock,
+  LogOut,
   Menu,
   RefreshCw,
   ShieldCheck,
   User,
+  Video,
   XCircle,
   Youtube,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { TrainerAccessRequestRecord, TrainerRequestStatus } from '../types/auth';
 import { apiUrl } from '../utils/serverUrl';
+import { signInTrainerWithGoogle } from '../services/firebaseTrainerService';
 
 interface RolePortalScreenProps {
   hasTrainerAccess: boolean;
   trainerLabel: string | null;
+  isGoogleTrainer?: boolean;
+  googleUserEmail?: string | null;
   pendingRequestsCount?: number;
   onSelectStudent: () => void;
   onTrainerAuthenticated: (token: string, label: string | null) => void;
+  onTrainerLogout?: () => void;
   onEnterTrainerDirect: () => void;
   onOpenAdmin: () => void;
   onOpenTrainerProfiles: () => void;
+  onOpenTutorialStudio?: () => void;
 }
 
 type TrainerPanelMode = 'idle' | 'login' | 'proposal';
@@ -44,15 +51,23 @@ interface SubmittedProposalState {
 export function RolePortalScreen({
   hasTrainerAccess,
   trainerLabel,
+  isGoogleTrainer = false,
+  googleUserEmail = null,
   pendingRequestsCount = 0,
   onSelectStudent,
   onTrainerAuthenticated,
+  onTrainerLogout,
   onEnterTrainerDirect,
   onOpenAdmin,
   onOpenTrainerProfiles,
+  onOpenTutorialStudio,
 }: RolePortalScreenProps) {
   const [panelMode, setPanelMode] = useState<TrainerPanelMode>('idle');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Google Sign-In state
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [googleError, setGoogleError] = useState<string | null>(null);
 
   // Existing trainer login state
   const [codeInput, setCodeInput] = useState('');
@@ -98,6 +113,49 @@ export function RolePortalScreen({
     },
     [onTrainerAuthenticated]
   );
+
+  const handleGoogleSignIn = async () => {
+    setGoogleBusy(true);
+    setGoogleError(null);
+    setErrorMsg(null);
+    try {
+      const { user, idToken } = await signInTrainerWithGoogle();
+      const res = await fetch(apiUrl('/api/auth/trainer/google'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        label?: string | null;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        setGoogleError(data.error || 'Connexion Google refusée par le serveur.');
+        return;
+      }
+      onTrainerAuthenticated(data.token, data.label ?? user.displayName ?? null);
+      setPanelMode('idle');
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setGoogleError('Connexion Google annulée.');
+      } else if (code === 'auth/popup-blocked') {
+        setGoogleError(
+          'La fenêtre Google a été bloquée par votre navigateur. Autorisez les popups puis réessayez.'
+        );
+      } else {
+        setGoogleError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Impossible de se connecter avec Google.'
+        );
+      }
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
 
   const handleTrainerSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -392,7 +450,13 @@ export function RolePortalScreen({
                   </div>
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#CBD5E1]">
                     <Lock className="w-3.5 h-3.5 text-[#A78BFA]" />
-                    <span>{hasTrainerAccess ? 'Session active' : 'Accès validé par Admin'}</span>
+                    <span>
+                      {hasTrainerAccess
+                        ? isGoogleTrainer
+                          ? 'Google connecté'
+                          : 'Session active'
+                        : 'Compte Google ou Code'}
+                    </span>
                   </span>
                 </div>
 
@@ -401,20 +465,59 @@ export function RolePortalScreen({
                     Formateur
                   </h2>
                   <p className="text-sm text-[#CBD5E1] leading-relaxed">
-                    Créez une classe virtuelle, répartissez vos élèves par sous-groupes de niveau, corrigez leurs copies et échangez à la voix.
+                    Créez une classe virtuelle, publiez des expressions visuelles ou mathématiques au tableau, corrigez les copies et échangez à la voix.
                   </p>
                 </div>
 
                 {panelMode === 'idle' && (
                   <ul className="space-y-1.5 text-xs text-[#94A3B8]">
+                    <li>Connexion rapide avec votre compte Google et profil permanent</li>
                     <li>Création de classe (avec code ou salon ouvert)</li>
                     <li>Tableaux publics, par groupe de niveau et privés</li>
-                    <li>Proposer une formation et obtenir un accès validé</li>
                   </ul>
                 )}
 
                 {panelMode === 'login' && !hasTrainerAccess && (
                   <form onSubmit={handleTrainerSubmit} className="space-y-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={googleBusy}
+                      onClick={() => void handleGoogleSignIn()}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-[#F1F5F9] disabled:opacity-60 text-[#0F172A] text-sm font-bold inline-flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer"
+                    >
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                        />
+                      </svg>
+                      <span>{googleBusy ? 'Connexion Google…' : 'Se connecter avec Google'}</span>
+                    </button>
+
+                    {googleError && (
+                      <p role="alert" className="text-xs font-medium text-[#FCA5A5]">
+                        {googleError}
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
+                      <div className="h-px flex-1 bg-[#26334D]" />
+                      <span>ou avec un code formateur</span>
+                      <div className="h-px flex-1 bg-[#26334D]" />
+                    </div>
+
                     <div className="space-y-1.5">
                       <label
                         htmlFor="trainer-access-code"
@@ -712,29 +815,82 @@ export function RolePortalScreen({
               </div>
 
               {hasTrainerAccess ? (
-                <button
-                  type="button"
-                  onClick={onEnterTrainerDirect}
-                  className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-base font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <span>
-                    {trainerLabel ? `Continuer (${trainerLabel})` : 'Accéder à l’espace Formateur'}
-                  </span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={onEnterTrainerDirect}
+                    className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-base font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <span>
+                      {trainerLabel ? `Continuer (${trainerLabel})` : 'Accéder à l’espace Formateur'}
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  {googleUserEmail && (
+                    <p className="text-[11px] text-[#94A3B8] text-center truncate">
+                      Connecté avec Google · {googleUserEmail}
+                    </p>
+                  )}
+                  {onTrainerLogout && (
+                    <button
+                      type="button"
+                      onClick={onTrainerLogout}
+                      className="w-full min-h-[40px] px-4 py-2 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#334155] text-xs font-semibold text-[#CBD5E1] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5 text-[#94A3B8]" />
+                      <span>
+                        {isGoogleTrainer ? 'Déconnexion Google' : 'Changer de compte formateur'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 panelMode === 'idle' && (
                   <div className="space-y-2.5">
                     <button
                       type="button"
+                      disabled={googleBusy}
+                      onClick={() => void handleGoogleSignIn()}
+                      className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-white hover:bg-[#F1F5F9] disabled:opacity-60 text-[#0F172A] text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-sm transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                        />
+                      </svg>
+                      <span>{googleBusy ? 'Connexion Google…' : 'Se connecter avec Google'}</span>
+                    </button>
+
+                    {googleError && (
+                      <p role="alert" className="text-xs font-medium text-[#FCA5A5]">
+                        {googleError}
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
                       onClick={() => {
                         setPanelMode('login');
                         setErrorMsg(null);
+                        setGoogleError(null);
                       }}
-                      className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-base font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+                      className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <KeyRound className="w-4 h-4" />
-                      <span>Entrer comme Formateur</span>
+                      <span>Entrer avec un code formateur</span>
                     </button>
 
                     <button
@@ -742,6 +898,7 @@ export function RolePortalScreen({
                       onClick={() => {
                         setPanelMode('proposal');
                         setPropError(null);
+                        setGoogleError(null);
                       }}
                       className="w-full min-h-[42px] px-4 py-2.5 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#4C1D95]/70 hover:border-[#A78BFA] text-sm font-semibold text-[#DDD6FE] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
                     >
@@ -754,6 +911,17 @@ export function RolePortalScreen({
                     </button>
                   </div>
                 )
+              )}
+
+              {onOpenTutorialStudio && panelMode === 'idle' && (
+                <button
+                  type="button"
+                  onClick={onOpenTutorialStudio}
+                  className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#1E1B4B]/70 hover:bg-[#312E81]/85 border border-[#818CF8]/45 text-xs sm:text-sm font-semibold text-[#E0E7FF] inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Video className="w-4 h-4 text-[#A5B4FC]" />
+                  <span>Générateur de Tuto Vidéo (hors ligne)</span>
+                </button>
               )}
             </div>
           </div>

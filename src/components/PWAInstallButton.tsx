@@ -113,7 +113,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                   <strong className="text-[#38BDF8]">Sur l’écran d’accueil</strong>.
                 </li>
                 <li>
-                  Confirmez pour jouer aux 8 tableaux en mode <strong className="text-[#34D399]">hors connexion</strong> (les duels restent en ligne).
+                  Confirmez pour utiliser les 8 tableaux et le{' '}
+                  <strong className="text-[#34D399]">Générateur de Tuto</strong> hors connexion.
                 </li>
               </ol>
             ) : (
@@ -123,7 +124,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                   <strong className="text-[#38BDF8]">Installer</strong> dans la barre d’adresse (ou dans le menu du navigateur).
                 </p>
                 <p className="text-xs text-[#94A3B8]">
-                  Une fois installée, toute la progression Solo (8 tableaux, sons et effets) fonctionne sans connexion internet. Seuls les modes Duel et Compétition nécessitent le réseau.
+                  Une fois installée, toute la progression Solo (8 tableaux) et le Générateur de Tuto vidéo formateur fonctionnent sans connexion internet. Seuls les modes Duel et Classe en direct nécessitent le réseau.
                 </p>
               </div>
             )}

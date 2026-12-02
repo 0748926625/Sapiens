@@ -8,11 +8,18 @@ import {
   EyeOff,
   GraduationCap,
   KeyRound,
+  Lock,
   LogOut,
+  Mail,
+  MessageSquare,
   Plus,
   RefreshCw,
+  Server,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
+  Unlock,
+  UserCheck,
   X,
   XCircle,
 } from 'lucide-react';
@@ -21,7 +28,37 @@ import type {
   TrainerAccessRequestRecord,
   TrainerCodeRecord,
 } from '../types/auth';
-import { apiUrl } from '../utils/serverUrl';
+import {
+  type AdminTrainerFullInfo,
+  listAllTrainersAdmin,
+  sendTrainerMessageAdmin,
+  setTrainerBlockedAdmin,
+} from '../services/firebaseTrainerService';
+import {
+  apiUrl,
+  clearCustomServerUrl,
+  getBackendHttpBase,
+  getCustomServerUrl,
+  isNativeCapacitorApp,
+  setCustomServerUrl,
+} from '../utils/serverUrl';
+import { TrainingParticipantsPanel } from './TrainingParticipantsPanel';
+
+const parseJsonSafe = async <T,>(res: Response): Promise<T | null> => {
+  try {
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) {
+      const text = await res.text();
+      if (!text.trim().startsWith('{') && !text.trim().startsWith('[')) {
+        return null;
+      }
+      return JSON.parse(text) as T;
+    }
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+};
 
 interface AdminModalProps {
   open: boolean;
@@ -53,7 +90,8 @@ export function AdminModal({
   const [authError, setAuthError] = useState<string | null>(null);
 
   // Admin panel navigation
-  const [activeTab, setActiveTab] = useState<'requests' | 'codes'>('requests');
+  const [activeTab, setActiveTab] = useState<'requests' | 'codes' | 'trainers' | 'sessions'>('requests');
+  const [trainingSessionCount, setTrainingSessionCount] = useState<number | null>(null);
 
   // Trainer codes management
   const [codes, setCodes] = useState<TrainerCodeRecord[]>([]);
@@ -73,6 +111,14 @@ export function AdminModal({
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectReasonInput, setRejectReasonInput] = useState('');
 
+  // Registered trainers management
+  const [trainers, setTrainers] = useState<AdminTrainerFullInfo[]>([]);
+  const [loadingTrainers, setLoadingTrainers] = useState(false);
+  const [messagingTrainer, setMessagingTrainer] = useState<AdminTrainerFullInfo | null>(null);
+  const [messageText, setMessageText] = useState('');
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [messageFeedback, setMessageFeedback] = useState<string | null>(null);
+
   // Change admin password
   const [pwFormOpen, setPwFormOpen] = useState(false);
   const [curPw, setCurPw] = useState('');
@@ -81,19 +127,38 @@ export function AdminModal({
   const [showChangePw, setShowChangePw] = useState(false);
   const [pwFeedback, setPwFeedback] = useState<{ text: string; ok: boolean } | null>(null);
 
+  // Native APK server URL diagnostic & override
+  const isNativeApk = isNativeCapacitorApp();
+  const [serverReachable, setServerReachable] = useState<'checking' | 'ok' | 'error'>('checking');
+  const [serverHttpError, setServerHttpError] = useState<string | null>(null);
+  const [serverConfigOpen, setServerConfigOpen] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState(() => getBackendHttpBase());
+  const [serverUrlMsg, setServerUrlMsg] = useState<{ text: string; ok: boolean } | null>(null);
+
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
+    setServerReachable('checking');
+    setServerHttpError(null);
     try {
       const res = await fetch(apiUrl('/api/auth/admin/status'));
-      if (res.ok) {
-        const data = (await res.json()) as AdminStatus;
+      const data = await parseJsonSafe<AdminStatus>(res);
+      if (res.ok && data) {
         setStatus(data);
+        setServerReachable('ok');
         if (typeof data.pendingRequestsCount === 'number') {
           onPendingCountChange?.(data.pendingRequestsCount);
         }
+      } else {
+        setServerReachable('error');
+        setServerHttpError(
+          res.status === 404
+            ? 'Serveur distant non publié ou introuvable (HTTP 404).'
+            : `Réponse inattendue du serveur (HTTP ${res.status}).`
+        );
       }
     } catch {
-      // ignore network error
+      setServerReachable('error');
+      setServerHttpError('Impossible de joindre le serveur.');
     } finally {
       setLoadingStatus(false);
     }
@@ -159,6 +224,65 @@ export function AdminModal({
     [onAdminLogout, onPendingCountChange]
   );
 
+  const fetchTrainers = useCallback(async () => {
+    setLoadingTrainers(true);
+    try {
+      const list = await listAllTrainersAdmin();
+      setTrainers(list || []);
+    } catch {
+      setPanelError('Impossible de charger la liste des formateurs.');
+    } finally {
+      setLoadingTrainers(false);
+    }
+  }, []);
+
+  const handleToggleBlockTrainer = async (trainer: AdminTrainerFullInfo) => {
+    const nextBlocked = !trainer.blocked;
+    try {
+      await setTrainerBlockedAdmin(trainer.uid, nextBlocked);
+      setTrainers((prev) =>
+        prev.map((t) => (t.uid === trainer.uid ? { ...t, blocked: nextBlocked } : t))
+      );
+    } catch {
+      setPanelError('Impossible de modifier le statut du formateur.');
+    }
+  };
+
+  const handleSendTrainerMessage = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!messagingTrainer || !messageText.trim()) return;
+    setSendingMessage(true);
+    setMessageFeedback(null);
+    try {
+      await sendTrainerMessageAdmin(messagingTrainer.uid, messageText.trim());
+      setMessageFeedback('Message envoyé au formateur avec succès.');
+      setTimeout(() => {
+        setMessagingTrainer(null);
+        setMessageText('');
+        setMessageFeedback(null);
+      }, 1500);
+    } catch {
+      setMessageFeedback('Erreur lors de l’envoi du message.');
+    } finally {
+      setSendingMessage(false);
+    }
+  };
+
+  const fetchTrainingSessionCount = useCallback(async (token: string) => {
+    try {
+      const res = await fetch(apiUrl('/api/admin/training-sessions'), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { sessions?: unknown[] };
+      if (Array.isArray(data.sessions)) {
+        setTrainingSessionCount(data.sessions.length);
+      }
+    } catch {
+      // Ignore count prefetch error
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     setAuthError(null);
@@ -169,8 +293,10 @@ export function AdminModal({
     if (adminToken) {
       fetchCodes(adminToken);
       fetchRequests(adminToken, true);
+      void fetchTrainers();
+      void fetchTrainingSessionCount(adminToken);
     }
-  }, [open, adminToken, fetchStatus, fetchCodes, fetchRequests]);
+  }, [open, adminToken, fetchStatus, fetchCodes, fetchRequests, fetchTrainers, fetchTrainingSessionCount]);
 
   if (!open) return null;
 
@@ -193,18 +319,30 @@ export function AdminModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: clean }),
       });
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = await parseJsonSafe<{ token?: string; error?: string }>(res);
+      if (!data) {
+        setAuthError(
+          res.status === 404
+            ? 'Serveur distant introuvable (HTTP 404). Publiez l’application ou vérifiez l’URL du serveur.'
+            : `Réponse serveur invalide (HTTP ${res.status}).`
+        );
+        return;
+      }
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'Configuration impossible.');
-        fetchStatus();
+        void fetchStatus();
         return;
       }
       setPasswordInput('');
       setConfirmInput('');
-      setStatus({ configured: true, viaEnv: false });
+      setStatus((prev) => ({
+        configured: true,
+        viaEnv: false,
+        turnActive: prev?.turnActive,
+      }));
       onAdminAuthenticated(data.token);
     } catch {
-      setAuthError('Serveur inaccessible.');
+      setAuthError('Serveur inaccessible. Vérifiez la connexion internet ou l’URL du serveur.');
     } finally {
       setAuthBusy(false);
     }
@@ -212,7 +350,8 @@ export function AdminModal({
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
-    if (!passwordInput) {
+    const cleanPw = passwordInput.trim();
+    if (!cleanPw) {
       setAuthError('Saisissez le mot de passe administrateur.');
       return;
     }
@@ -222,9 +361,18 @@ export function AdminModal({
       const res = await fetch(apiUrl('/api/auth/admin/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
+        body: JSON.stringify({ password: cleanPw }),
       });
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = await parseJsonSafe<{ token?: string; error?: string }>(res);
+      if (!data) {
+        setAuthError(
+          res.status === 404
+            ? 'Serveur distant introuvable (HTTP 404). Publiez l’application (Partager / Déployer) ou configurez l’URL du serveur ci-dessous.'
+            : `Serveur indisponible (HTTP ${res.status}).`
+        );
+        if (isNativeApk) setServerConfigOpen(true);
+        return;
+      }
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'Mot de passe incorrect.');
         return;
@@ -232,10 +380,30 @@ export function AdminModal({
       setPasswordInput('');
       onAdminAuthenticated(data.token);
     } catch {
-      setAuthError('Serveur inaccessible.');
+      setAuthError('Serveur inaccessible. Vérifiez votre connexion ou l’URL du serveur.');
+      if (isNativeApk) setServerConfigOpen(true);
     } finally {
       setAuthBusy(false);
     }
+  };
+
+  const handleSaveServerUrl = () => {
+    const res = setCustomServerUrl(serverUrlDraft);
+    if (!res.ok) {
+      setServerUrlMsg({ text: res.error, ok: false });
+      return;
+    }
+    setServerUrlDraft(res.url);
+    setServerUrlMsg({ text: 'URL enregistrée. Test de connexion en cours…', ok: true });
+    void fetchStatus();
+  };
+
+  const handleResetServerUrl = () => {
+    clearCustomServerUrl();
+    const def = getBackendHttpBase();
+    setServerUrlDraft(def);
+    setServerUrlMsg({ text: 'URL par défaut restaurée.', ok: true });
+    void fetchStatus();
   };
 
   const handleGenerateCode = async (e: FormEvent) => {
@@ -539,7 +707,11 @@ export function AdminModal({
       aria-labelledby="admin-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-6"
     >
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-[#131C31] border border-[#26334D] text-[#F8FAFC] overflow-hidden">
+      <div
+        className={`w-full ${
+          activeTab === 'sessions' ? 'max-w-4xl' : 'max-w-2xl'
+        } max-h-[90vh] flex flex-col rounded-2xl bg-[#131C31] border border-[#26334D] text-[#F8FAFC] overflow-hidden transition-all`}
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-[#1E293B] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -690,6 +862,86 @@ export function AdminModal({
                 >
                   {authBusy ? 'Connexion…' : 'Se connecter'}
                 </button>
+
+                {isNativeApk && (
+                  <div className="rounded-xl bg-[#0B1120] border border-[#26334D] p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#CBD5E1]">
+                        <Server className="w-3.5 h-3.5 text-[#38BDF8]" />
+                        <span>
+                          Serveur APK :{' '}
+                          <span
+                            className={
+                              serverReachable === 'ok'
+                                ? 'text-[#34D399]'
+                                : serverReachable === 'error'
+                                  ? 'text-[#FCA5A5]'
+                                  : 'text-[#FDE68A]'
+                            }
+                          >
+                            {serverReachable === 'ok'
+                              ? 'Connecté'
+                              : serverReachable === 'error'
+                                ? 'Inaccessible'
+                                : 'Vérification…'}
+                          </span>
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setServerConfigOpen((prev) => !prev)}
+                        className="text-xs font-semibold text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        {serverConfigOpen ? 'Masquer' : 'Configurer l’URL'}
+                      </button>
+                    </div>
+
+                    {serverHttpError && (
+                      <p className="text-[11px] text-[#FCA5A5] leading-relaxed">
+                        {serverHttpError} Assurez-vous que l’application est bien publiée/partagée ou renseignez l’URL HTTPS du serveur.
+                      </p>
+                    )}
+
+                    {serverConfigOpen && (
+                      <div className="space-y-2 pt-1">
+                        <input
+                          type="url"
+                          value={serverUrlDraft}
+                          onChange={(e) => setServerUrlDraft(e.target.value)}
+                          placeholder="https://votre-serveur.run.app"
+                          className="w-full px-3 py-2 rounded-lg bg-[#131C31] border border-[#334155] text-xs font-mono text-[#F8FAFC]"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleSaveServerUrl}
+                            className="px-3 py-1.5 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Tester &amp; enregistrer
+                          </button>
+                          {getCustomServerUrl() && (
+                            <button
+                              type="button"
+                              onClick={handleResetServerUrl}
+                              className="px-3 py-1.5 rounded-lg bg-[#131C31] border border-[#334155] text-xs text-[#CBD5E1] cursor-pointer"
+                            >
+                              URL par défaut
+                            </button>
+                          )}
+                        </div>
+                        {serverUrlMsg && (
+                          <p
+                            className={`text-[11px] font-medium ${
+                              serverUrlMsg.ok ? 'text-[#34D399]' : 'text-[#FCA5A5]'
+                            }`}
+                          >
+                            {serverUrlMsg.text}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </form>
             )
           ) : (
@@ -739,6 +991,26 @@ export function AdminModal({
                     <span>Déconnexion</span>
                   </button>
                 </div>
+              </div>
+
+              <div
+                className={`rounded-xl border px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                  status?.turnActive
+                    ? 'bg-[#064E3B]/45 border-[#10B981]/50 text-[#A7F3D0]'
+                    : 'bg-[#0B1120] border-[#26334D] text-[#CBD5E1]'
+                }`}
+              >
+                <span>
+                  Relais audio WebRTC (Cloudflare TURN) :{' '}
+                  <strong className={status?.turnActive ? 'text-[#34D399]' : 'text-[#FBBF24]'}>
+                    {status?.turnActive ? 'Actif (4G/Wi-Fi fiabilisés)' : 'STUN seul (non configuré)'}
+                  </strong>
+                </span>
+                {!status?.turnActive && (
+                  <span className="text-[11px] text-[#94A3B8]">
+                    Ajoutez CLOUDFLARE_TURN_KEY_ID et CLOUDFLARE_TURN_API_TOKEN dans Secrets.
+                  </span>
+                )}
               </div>
 
               {status?.isDefaultPassword && !status?.viaEnv && !pwFormOpen && (
@@ -827,7 +1099,7 @@ export function AdminModal({
               <div
                 role="tablist"
                 aria-label="Sections d'administration"
-                className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#0B1120] border border-[#26334D]"
+                className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-1 rounded-xl bg-[#0B1120] border border-[#26334D]"
               >
                 <button
                   type="button"
@@ -854,6 +1126,32 @@ export function AdminModal({
                   }`}
                 >
                   Codes formateurs ({codes.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'trainers'}
+                  onClick={() => setActiveTab('trainers')}
+                  className={`min-h-[38px] px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'trainers'
+                      ? 'bg-[#059669] text-white'
+                      : 'text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  Formateurs inscrits ({trainers.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'sessions'}
+                  onClick={() => setActiveTab('sessions')}
+                  className={`min-h-[38px] px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'sessions'
+                      ? 'bg-[#D97706] text-white'
+                      : 'text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  Suivi &amp; Participants{trainingSessionCount !== null ? ` (${trainingSessionCount})` : ''}
                 </button>
               </div>
 
@@ -1030,7 +1328,7 @@ export function AdminModal({
                     </div>
                   )}
                 </div>
-              ) : (
+              ) : activeTab === 'codes' ? (
                 <>
                   {/* Create Trainer Password */}
                   <form onSubmit={handleGenerateCode} className="space-y-3">
@@ -1190,6 +1488,149 @@ export function AdminModal({
                     )}
                   </div>
                 </>
+              ) : activeTab === 'sessions' ? (
+                <TrainingParticipantsPanel
+                  mode="admin"
+                  authToken={adminToken}
+                  onSessionCountChange={setTrainingSessionCount}
+                  onAuthExpired={onAdminLogout}
+                />
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+                    <span className="font-semibold text-[#E2E8F0]">
+                      Formateurs Google et comptes enregistrés ({trainers.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchTrainers()}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingTrainers ? 'animate-spin' : ''}`} />
+                      <span>Actualiser</span>
+                    </button>
+                  </div>
+
+                  {loadingTrainers && trainers.length === 0 ? (
+                    <p className="text-xs text-[#94A3B8]">Chargement des formateurs inscrits…</p>
+                  ) : trainers.length === 0 ? (
+                    <div className="rounded-xl bg-[#0B1120] border border-[#26334D] p-4 text-xs text-[#94A3B8] leading-relaxed">
+                      Aucun formateur n&apos;est encore inscrit dans la base Firestore.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#1E293B] rounded-xl bg-[#0B1120] border border-[#26334D]">
+                      {trainers.map((t) => (
+                        <div key={t.uid} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 text-sm font-semibold text-[#F8FAFC]">
+                              <span className="truncate">{t.displayName}</span>
+                              <span className="text-[#475569]">·</span>
+                              <span className="font-mono text-xs text-[#38BDF8] truncate">{t.email}</span>
+                              <span
+                                className={`text-[11px] px-2 py-0.5 rounded-full font-semibold ${
+                                  t.blocked
+                                    ? 'bg-[#450A0A] text-[#FCA5A5] border border-[#DC2626]/50'
+                                    : 'bg-[#064E3B] text-[#34D399] border border-[#10B981]/50'
+                                }`}
+                              >
+                                {t.blocked ? 'Bloqué' : 'Actif'}
+                              </span>
+                            </div>
+                            <div className="text-xs text-[#94A3B8] truncate">
+                              {t.headline || 'Formateur SAPIENS'} {t.subjects.length > 0 ? `· ${t.subjects.join(', ')}` : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMessagingTrainer(t);
+                                setMessageText('');
+                                setMessageFeedback(null);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0C4A6E]/60 hover:bg-[#0284C7] border border-[#38BDF8]/40 text-xs font-semibold text-[#BAE6FD] hover:text-white cursor-pointer"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 text-[#38BDF8]" />
+                              <span>Message</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleBlockTrainer(t)}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                t.blocked
+                                  ? 'bg-[#064E3B]/70 hover:bg-[#059669] border-[#34D399]/50 text-white'
+                                  : 'bg-[#450A0A]/70 hover:bg-[#7F1D1D] border-[#DC2626]/50 text-[#FECACA]'
+                              }`}
+                            >
+                              {t.blocked ? (
+                                <>
+                                  <Unlock className="w-3.5 h-3.5 text-[#34D399]" />
+                                  <span>Débloquer</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Lock className="w-3.5 h-3.5 text-[#F87171]" />
+                                  <span>Bloquer</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {messagingTrainer && (
+                    <div className="rounded-xl bg-[#131C31] border border-[#38BDF8]/50 p-4 space-y-3 mt-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#F8FAFC] inline-flex items-center gap-1.5">
+                          <Mail className="w-4 h-4 text-[#38BDF8]" />
+                          <span>Envoyer un message à {messagingTrainer.displayName} ({messagingTrainer.email})</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setMessagingTrainer(null)}
+                          className="p-1 rounded hover:bg-[#1E293B] text-[#94A3B8] hover:text-white"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <form onSubmit={handleSendTrainerMessage} className="space-y-2.5">
+                        <textarea
+                          rows={3}
+                          maxLength={500}
+                          required
+                          value={messageText}
+                          onChange={(e) => setMessageText(e.target.value)}
+                          placeholder="Écrivez votre message ou consigne administrative ici..."
+                          className="w-full px-3 py-2 rounded-xl bg-[#0B1120] border border-[#334155] focus:border-[#38BDF8] outline-none text-xs text-[#F8FAFC] resize-none"
+                        />
+                        {messageFeedback && (
+                          <div className="text-xs font-semibold text-[#34D399]">
+                            {messageFeedback}
+                          </div>
+                        )}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setMessagingTrainer(null)}
+                            className="px-3 py-1.5 rounded-lg bg-[#0B1120] border border-[#334155] text-xs text-[#CBD5E1]"
+                          >
+                            Annuler
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={sendingMessage || !messageText.trim()}
+                            className="px-4 py-1.5 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] disabled:opacity-50 text-white text-xs font-bold"
+                          >
+                            {sendingMessage ? 'Envoi...' : 'Envoyer le message'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  )}
+                </div>
               )}
             </>
           )}

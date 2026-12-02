@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "TrainerPublicProfile": {
+      "title": "TrainerPublicProfile",
+      "description": "Public showcase profile of a trainer (no PII such as email or phone).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trainer owning this profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public display name of the trainer.",
+          "minLength": 2,
+          "maxLength": 50
+        },
+        "headline": {
+          "type": "string",
+          "description": "Short specialty or tagline.",
+          "maxLength": 120
+        },
+        "formationTitle": {
+          "type": "string",
+          "description": "Optional current formation title.",
+          "maxLength": 100
+        },
+        "subjects": {
+          "type": "array",
+          "description": "List of up to 6 subjects taught."
+        },
+        "bio": {
+          "type": "string",
+          "description": "Public biography and teaching approach.",
+          "maxLength": 800
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional HTTPS avatar URL (e.g., Google photoURL).",
+          "maxLength": 1024
+        },
+        "videos": {
+          "type": "array",
+          "description": "List of up to 8 YouTube course preview video objects."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "headline", "subjects", "bio", "videos", "createdAt", "updatedAt"]
+    },
+    "TrainerPrivateInfo": {
+      "title": "TrainerPrivateInfo",
+      "description": "Private contact information and email isolated per trainer UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google email address of the trainer.",
+          "maxLength": 160
+        },
+        "contactInfo": {
+          "type": "string",
+          "description": "Optional private or preferred contact info.",
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["uid", "email", "contactInfo", "createdAt", "updatedAt"]
+    },
+    "TrainingSession": {
+      "title": "TrainingSession",
+      "description": "Metadata and summary for a training session run by a verified Google trainer.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "Unique session identifier ({roomCode}-{startedAt}).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "description": "Classroom code.",
+          "minLength": 2,
+          "maxLength": 12
+        },
+        "courseTitle": {
+          "type": "string",
+          "description": "Title of the training session.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "teacherName": {
+          "type": "string",
+          "description": "Display name of the trainer.",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "teacherUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trainer owning this session.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isOpen": {
+          "type": "boolean",
+          "description": "Whether the room was publicly open."
+        },
+        "status": {
+          "type": "string",
+          "description": "Session lifecycle state (live or completed)."
+        },
+        "startedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the session started."
+        },
+        "endedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when the session ended (or null)."
+        },
+        "plannedDurationMin": {
+          "type": "number",
+          "description": "Planned duration in minutes (or null)."
+        },
+        "attendeeCount": {
+          "type": "number",
+          "description": "Number of recorded attendees."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "sessionId",
+        "roomCode",
+        "courseTitle",
+        "teacherName",
+        "teacherUid",
+        "isOpen",
+        "status",
+        "startedAt",
+        "attendeeCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrainingAttendee": {
+      "title": "TrainingAttendee",
+      "description": "Detailed participation record of a learner within a training session (display name only, no PII).",
+      "type": "object",
+      "properties": {
+        "participantId": {
+          "type": "string",
+          "description": "Ephemeral session participant ID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teacherUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning trainer.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Learner display name used in the session.",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "groupName": {
+          "type": "string",
+          "description": "Optional sub-group name.",
+          "maxLength": 40
+        },
+        "joinedAt": {
+          "type": "number",
+          "description": "Epoch ms of arrival."
+        },
+        "lastSeenAt": {
+          "type": "number",
+          "description": "Epoch ms of departure or last activity."
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Estimated attendance duration in minutes."
+        },
+        "presenceConfirmed": {
+          "type": "boolean",
+          "description": "Whether the learner responded to quick presence check."
+        },
+        "lastPresenceAckAt": {
+          "type": "number",
+          "description": "Epoch ms of last presence confirmation or null."
+        },
+        "screenAwayCount": {
+          "type": "number",
+          "description": "Number of times learner navigated away from screen."
+        },
+        "handRaisedCount": {
+          "type": "number",
+          "description": "Number of times learner raised hand."
+        },
+        "questions": {
+          "type": "array",
+          "description": "Up to 15 written questions asked during the session."
+        },
+        "spokeInClass": {
+          "type": "boolean",
+          "description": "Whether the learner spoke via microphone."
+        },
+        "submittedCopy": {
+          "type": "boolean",
+          "description": "Whether the learner submitted a copy or board annotation."
+        },
+        "submissionStatus": {
+          "type": "string",
+          "description": "Correction status: none, pending, correct, or needs_work."
+        },
+        "grade": {
+          "type": "string",
+          "description": "Optional teacher grade label.",
+          "maxLength": 32
+        },
+        "remark": {
+          "type": "string",
+          "description": "Optional teacher remark.",
+          "maxLength": 500
+        },
+        "rating": {
+          "type": "number",
+          "description": "Optional 1..5 course rating."
+        },
+        "ratingComment": {
+          "type": "string",
+          "description": "Optional rating comment.",
+          "maxLength": 350
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "participantId",
+        "teacherUid",
+        "studentName",
+        "joinedAt",
+        "lastSeenAt",
+        "durationMinutes",
+        "presenceConfirmed",
+        "screenAwayCount",
+        "handRaisedCount",
+        "questions",
+        "spokeInClass",
+        "submittedCopy",
+        "submissionStatus",
+        "grade",
+        "remark",
+        "ratingComment",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/trainerProfiles/{trainerId}": {
+      "schema": { "$ref": "#/entities/TrainerPublicProfile" },
+      "description": "Public directory of permanent trainer profiles."
+    },
+    "/trainerPrivateInfo/{trainerId}": {
+      "schema": { "$ref": "#/entities/TrainerPrivateInfo" },
+      "description": "PII-isolated trainer email and private contact fields."
+    },
+    "/trainingSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/TrainingSession" },
+      "description": "Trainer-owned history of live and completed training sessions."
+    },
+    "/trainingSessions/{sessionId}/attendees/{attendeeId}": {
+      "schema": { "$ref": "#/entities/TrainingAttendee" },
+      "description": "Detailed learner attendance and participation records scoped to a training session."
+    }
+  }
+}

@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  acquirePodcastMicrophone,
+  createPodcastAudioProcessor,
+  type PodcastAudioProcessor,
+} from '../utils/podcastAudioFilter';
 
 export type VoiceNoteStatus = 'idle' | 'recording' | 'preview';
 
@@ -8,7 +13,7 @@ export interface VoiceNoteResult {
 }
 
 const MAX_VOICE_DURATION_SEC = 60;
-const MAX_VOICE_NOTE_CHARS = 880_000;
+const MAX_VOICE_NOTE_CHARS = 1_500_000;
 
 const isIosDevice = (): boolean => {
   if (typeof navigator === 'undefined') return false;
@@ -80,6 +85,7 @@ export const useVoiceNoteRecorder = () => {
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<PodcastAudioProcessor | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
   const startedAtRef = useRef<number>(0);
@@ -95,6 +101,10 @@ export const useVoiceNoteRecorder = () => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    if (processorRef.current) {
+      processorRef.current.cleanup();
+      processorRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -142,38 +152,22 @@ export const useVoiceNoteRecorder = () => {
     setPreviewData(null);
     cleanupMedia();
 
-    let stream: MediaStream;
+    let rawStream: MediaStream;
     try {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video: false,
-        });
-      } catch (err) {
-        const name = (err as { name?: string } | null)?.name || '';
-        if (
-          name === 'NotAllowedError' ||
-          name === 'PermissionDeniedError' ||
-          name === 'SecurityError' ||
-          name === 'NotFoundError' ||
-          name === 'DevicesNotFoundError'
-        ) {
-          throw err;
-        }
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      }
+      rawStream = await acquirePodcastMicrophone();
     } catch (err) {
       setError(getVoiceMicErrorMessage(err));
       return false;
     }
 
     try {
+      // Traitement audio qualité broadcast / podcast (filtre passe-haut, anti-boue, présence, dé-esseur, compresseur)
+      const processor = createPodcastAudioProcessor(rawStream);
+      processorRef.current = processor;
+      const stream = processor.outputStream;
+
       const mimeType = pickVoiceMimeType();
-      const options: MediaRecorderOptions = { audioBitsPerSecond: 32_000 };
+      const options: MediaRecorderOptions = { audioBitsPerSecond: 96_000 };
       if (mimeType) options.mimeType = mimeType;
 
       let recorder: MediaRecorder;
@@ -291,9 +285,12 @@ export const useVoiceNoteRecorder = () => {
         }
       }, 250);
 
-      return true;
     } catch {
-      stream.getTracks().forEach((t) => t.stop());
+      try {
+        rawStream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // ignore
+      }
       cleanupMedia();
       setStatus('idle');
       setError('Impossible de démarrer la note vocale sur ce navigateur.');

@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUpRight,
+  Circle,
   Download,
   Eraser,
   Grid3X3,
+  Minus,
   PenTool,
   Send,
+  Square,
   Trash2,
+  Triangle,
   Type,
   Undo2,
 } from 'lucide-react';
 
-type DraftTool = 'pen' | 'text' | 'eraser';
+type DraftTool = 'pen' | 'line' | 'arrow' | 'rect' | 'circle' | 'triangle' | 'text' | 'eraser';
 type PaperTheme = 'grid' | 'white' | 'slate';
 
 interface TeacherDraftPadProps {
@@ -78,6 +83,8 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
   const headerSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const isDrawingRef = useRef(false);
   const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+  const shapeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const shapeBaseSnapRef = useRef<ImageData | null>(null);
 
   const [tool, setTool] = useState<DraftTool>('pen');
   const [paper, setPaper] = useState<PaperTheme>('grid');
@@ -247,6 +254,73 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
     };
   };
 
+  const drawDraftShape = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      shapeTool: DraftTool,
+      p0: { x: number; y: number },
+      p1: { x: number; y: number }
+    ) => {
+      const sw = thickStroke ? 6 : 3.5;
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = resolveInkHex(colorId, paper);
+      ctx.lineWidth = sw;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      if (shapeTool === 'line') {
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+      } else if (shapeTool === 'arrow') {
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const len = Math.hypot(dx, dy);
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        if (len >= 12) {
+          const ang = Math.atan2(dy, dx);
+          const head = Math.max(14, sw * 3.5);
+          ctx.moveTo(p1.x - head * Math.cos(ang - Math.PI / 6), p1.y - head * Math.sin(ang - Math.PI / 6));
+          ctx.lineTo(p1.x, p1.y);
+          ctx.lineTo(p1.x - head * Math.cos(ang + Math.PI / 6), p1.y - head * Math.sin(ang + Math.PI / 6));
+        }
+        ctx.stroke();
+      } else if (shapeTool === 'rect') {
+        ctx.strokeRect(
+          Math.min(p0.x, p1.x),
+          Math.min(p0.y, p1.y),
+          Math.abs(p1.x - p0.x),
+          Math.abs(p1.y - p0.y)
+        );
+      } else if (shapeTool === 'circle') {
+        const cx = (p0.x + p1.x) / 2;
+        const cy = (p0.y + p1.y) / 2;
+        const rx = Math.max(3, Math.abs(p1.x - p0.x) / 2);
+        const ry = Math.max(3, Math.abs(p1.y - p0.y) / 2);
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (shapeTool === 'triangle') {
+        const minX = Math.min(p0.x, p1.x);
+        const maxX = Math.max(p0.x, p1.x);
+        const topY = Math.min(p0.y, p1.y);
+        const botY = Math.max(p0.y, p1.y);
+        ctx.beginPath();
+        ctx.moveTo((minX + maxX) / 2, topY);
+        ctx.lineTo(maxX, botY);
+        ctx.lineTo(minX, botY);
+        ctx.closePath();
+        ctx.stroke();
+      }
+      ctx.restore();
+    },
+    [colorId, paper, resolveInkHex, thickStroke]
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     const pt = getCanvasPoint(e.clientX, e.clientY);
@@ -265,6 +339,17 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
     pushSnapshot();
     isDrawingRef.current = true;
     lastPointRef.current = pt;
+
+    if (tool !== 'pen' && tool !== 'eraser') {
+      try {
+        shapeBaseSnapRef.current = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
+      } catch {
+        shapeBaseSnapRef.current = null;
+      }
+      shapeStartRef.current = pt;
+      setHasInk(true);
+      return;
+    }
 
     ctx.save();
     if (tool === 'eraser') {
@@ -294,6 +379,16 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
     if (!ctx) return;
 
     const pt = getCanvasPoint(e.clientX, e.clientY);
+
+    if (tool !== 'pen' && tool !== 'eraser' && shapeStartRef.current) {
+      if (shapeBaseSnapRef.current) {
+        ctx.putImageData(shapeBaseSnapRef.current, 0, 0);
+      }
+      drawDraftShape(ctx, tool, shapeStartRef.current, pt);
+      lastPointRef.current = pt;
+      return;
+    }
+
     const prev = lastPointRef.current;
 
     ctx.save();
@@ -321,6 +416,8 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
     lastPointRef.current = null;
+    shapeStartRef.current = null;
+    shapeBaseSnapRef.current = null;
     saveInkToStorage();
   };
 
@@ -519,6 +616,33 @@ export const TeacherDraftPad: React.FC<TeacherDraftPadProps> = ({
             <PenTool className="w-3.5 h-3.5" />
             <span>Stylo</span>
           </button>
+          {(
+            [
+              { id: 'line', label: 'Segment', icon: <Minus className="w-3.5 h-3.5" /> },
+              { id: 'arrow', label: 'Flèche', icon: <ArrowUpRight className="w-3.5 h-3.5" /> },
+              { id: 'rect', label: 'Rect.', icon: <Square className="w-3.5 h-3.5" /> },
+              { id: 'circle', label: 'Cercle', icon: <Circle className="w-3.5 h-3.5" /> },
+              { id: 'triangle', label: 'Triangle', icon: <Triangle className="w-3.5 h-3.5" /> },
+            ] as Array<{ id: DraftTool; label: string; icon: React.ReactNode }>
+          ).map((gt) => (
+            <button
+              key={gt.id}
+              type="button"
+              onClick={() => {
+                setTool(gt.id);
+                setPendingTextPos(null);
+              }}
+              title={gt.label}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                tool === gt.id
+                  ? 'bg-[#0284C7] text-white'
+                  : 'bg-[#131C31] text-[#CBD5E1] hover:text-white'
+              }`}
+            >
+              {gt.icon}
+              <span className="hidden sm:inline">{gt.label}</span>
+            </button>
+          ))}
           <button
             type="button"
             onClick={() => setTool('text')}

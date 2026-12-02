@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   AlertCircle,
@@ -9,43 +9,56 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CircleDot,
   Clock,
   Copy,
   Download,
   Eraser,
   Eye,
-  FileCheck2,
+  FileText,
+  Film,
   Globe,
   GraduationCap,
   Hand,
+  Home,
   Hourglass,
   ImagePlus,
   KeyRound,
   Layers,
+  Lightbulb,
   Link2,
   Lock,
   LogOut,
+  Maximize2,
   Menu,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   MonitorOff,
   Pause,
+  Pencil,
   PenTool,
   Play,
   Plus,
   Power,
+  Radio,
   RotateCcw,
   Send,
+  Shapes,
+  Share2,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Upload,
   UserCheck,
   Users,
   Video,
+  VideoOff,
   Volume2,
   VolumeX,
   WifiOff,
@@ -54,10 +67,13 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type {
+  BoardDrawingKind,
+  BoardDrawingStroke,
+  BoardLatexBlock,
+  BoardPage,
   BoardVisibility,
   ClassroomGroup,
   ClassroomParticipant,
-  ClassroomQuiz,
   ClassroomRole,
   ClassroomState,
   ClassServerMessage,
@@ -71,12 +87,17 @@ import type {
 } from '../types/classroom';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { useClassroomAudio } from '../hooks/useClassroomAudio';
+import { useClassroomVideoBroadcast } from '../hooks/useClassroomVideoBroadcast';
 import { useClassroomPresence } from '../hooks/useClassroomPresence';
 import {
   useClassroomRecorder,
   type BoardVideoSnapshot,
 } from '../hooks/useClassroomRecorder';
-import { compressImageFile, formatBytesFr } from '../utils/imageCompress';
+import {
+  compositeAnnotatedImage,
+  compressImageFile,
+  formatBytesFr,
+} from '../utils/imageCompress';
 import {
   formatCountdownMs,
   formatCourseDuration,
@@ -94,18 +115,52 @@ import {
 } from '../utils/soundEffects';
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { ImageEditorModal } from './ImageEditorModal';
-import { QuizGeneratorModal, type PublishQuizPayload } from './QuizGeneratorModal';
-import { StudentQuizPanel, TeacherQuizMonitor } from './ClassroomQuizPanel';
+import { VisualExpressionBoardModal } from './VisualExpressionBoardModal';
+import { GeometryStudioModal } from './GeometryStudioModal';
+import type { GeometryDocument } from '../utils/geometryFigures';
+import { CourseShareModal } from './CourseShareModal';
 import { TeacherDraftPad } from './TeacherDraftPad';
+import { HandwritingLatexOverlay } from './HandwritingLatexOverlay';
+import { LatexMathRenderer } from './LatexMathRenderer';
+import { renderLatexBlockToImageDataUrl } from '../utils/canvasMathRenderer';
+import { normalizeMathLatex } from '../utils/mathLatexDisambiguation';
+import { BoardMultiPageViewer, getNormalizedBoardPages } from './BoardMultiPageViewer';
+import { BoardVideoStage } from './BoardVideoStage';
+import { VideoBoardPickerModal } from './VideoBoardPickerModal';
+import {
+  BoardDrawingControls,
+  BoardDrawingOverlay,
+  type BoardDrawingOverlayHandle,
+} from './BoardDrawingOverlay';
+import type { RenderedPdfBoardPage } from './PdfPagePickerModal';
+
+const PdfPagePickerModal = React.lazy(() =>
+  import('./PdfPagePickerModal').then((m) => ({ default: m.PdfPagePickerModal }))
+);
 import { VoiceNoteControls, VoiceNotePlayer } from './VoiceNoteControls';
+import { TrainingParticipantsPanel } from './TrainingParticipantsPanel';
+import { syncTrainingSessionToFirestore } from '../services/firebaseTrainerService';
+import { auth } from '../firebase';
 import { apiUrl, getPublicAppOrigin, wsUrl } from '../utils/serverUrl';
-import type { PortalRole } from '../types/auth';
+import type {
+  PortalRole,
+  StudentFormationRequestRecord,
+  TrainingSessionRecord,
+} from '../types/auth';
 
 interface ClassroomArenaProps {
   portalRole: PortalRole;
   trainerAuthToken: string | null;
+  prefillCourseRequest?: StudentFormationRequestRecord | null;
+  onClearPrefillCourseRequest?: () => void;
+  prefillJoinCode?: string | null;
+  onClearPrefillJoinCode?: () => void;
+  openFormationRequestsCount?: number;
+  onOpenFormationRequests?: () => void;
+  onFormationRequestUpdated?: () => void;
   onRequireTrainerAuth?: () => void;
   onOpenTrainerProfiles?: (opts?: { mode?: 'directory' | 'editor'; trainerId?: string | null }) => void;
+  onOpenTutorialStudio?: () => void;
   onBackToSolo: () => void;
 }
 
@@ -195,14 +250,27 @@ const GROUP_COLOR_STYLES: Record<
 export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   portalRole,
   trainerAuthToken,
+  prefillCourseRequest,
+  onClearPrefillCourseRequest,
+  prefillJoinCode,
+  onClearPrefillJoinCode,
+  openFormationRequestsCount = 0,
+  onOpenFormationRequests,
+  onFormationRequestUpdated,
   onRequireTrainerAuth,
   onOpenTrainerProfiles,
+  onOpenTutorialStudio,
   onBackToSolo,
 }) => {
   const isOnline = useOnlineStatus();
   const [participantId, setParticipantId] = useState<string>(() => getOrCreateParticipantId());
   const participantIdRef = useRef(participantId);
   participantIdRef.current = participantId;
+  const trainerAuthTokenRef = useRef<string | null>(trainerAuthToken);
+  trainerAuthTokenRef.current = trainerAuthToken;
+  const linkedFormationRequestIdRef = useRef<string | null>(null);
+  const onFormationRequestUpdatedRef = useRef(onFormationRequestUpdated);
+  onFormationRequestUpdatedRef.current = onFormationRequestUpdated;
   const [userName, setUserName] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(PSEUDO_KEY) || '';
@@ -214,7 +282,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const [nameRequiredHighlight, setNameRequiredHighlight] = useState(false);
 
   // Entry & Resume form state
-  const [classTitle, setClassTitle] = useState('Séance SAPIENS');
+  const [classTitle, setClassTitle] = useState('Calcul littéral');
   const [createOpenClass, setCreateOpenClass] = useState(false);
   const [scheduleMode, setScheduleMode] = useState<'now' | 'offset' | 'custom'>('now');
   const [scheduleOffsetMin, setScheduleOffsetMin] = useState<number>(15);
@@ -232,6 +300,10 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const [editDurationInput, setEditDurationInput] = useState<string>('60');
 
   const [openClassrooms, setOpenClassrooms] = useState<OpenClassroomSummary[]>([]);
+  const [invitedClassCode, setInvitedClassCode] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('class') || '').toUpperCase().slice(0, 4);
+  });
   const [joinCode, setJoinCode] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
     return (params.get('class') || '').toUpperCase().slice(0, 4);
@@ -251,7 +323,16 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const audioSignalHandlerRef = useRef<
     ((fromId: string, signal: RtcSignalPayload) => void) | null
   >(null);
+  const audioPcmHandlerRef = useRef<
+    ((fromId: string, sampleRate: number, pcmBase64: string) => void) | null
+  >(null);
   const audioPeerResetHandlerRef = useRef<((peerId: string) => void) | null>(null);
+  const videoSignalHandlerRef = useRef<
+    ((fromId: string, signal: RtcSignalPayload) => void) | null
+  >(null);
+  const cameraFrameHandlerRef = useRef<
+    ((fromId: string, frameData: string) => void) | null
+  >(null);
 
   const [wsConnected, setWsConnected] = useState(false);
   const [room, setRoom] = useState<ClassroomState | null>(null);
@@ -264,15 +345,78 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [confirmCloseClass, setConfirmCloseClass] = useState(false);
   const [classMenuOpen, setClassMenuOpen] = useState(false);
+  const [trainerAttendanceOpen, setTrainerAttendanceOpen] = useState(false);
+
+  // Post-session student course rating state
+  const activeStudentRatingReceiptRef = useRef<{
+    ratingTicket: string;
+    roomCode: string;
+    courseTitle: string;
+    teacherName: string;
+    teacherCodeId: string | null;
+  } | null>(null);
+  const ratedRoomCodesRef = useRef<Set<string>>(new Set());
+  const [pendingRatingSession, setPendingRatingSession] = useState<{
+    ratingTicket: string;
+    roomCode: string;
+    courseTitle: string;
+    teacherName: string;
+    teacherCodeId: string | null;
+  } | null>(() => {
+    try {
+      const saved = sessionStorage.getItem('sapiens_pending_rating_v1');
+      if (!saved) return null;
+      const parsed = JSON.parse(saved) as {
+        ratingTicket?: string;
+        roomCode?: string;
+        courseTitle?: string;
+        teacherName?: string;
+        teacherCodeId?: string | null;
+      };
+      if (parsed?.ratingTicket && parsed?.roomCode) {
+        return {
+          ratingTicket: parsed.ratingTicket,
+          roomCode: parsed.roomCode,
+          courseTitle: parsed.courseTitle || 'Calcul littéral',
+          teacherName: parsed.teacherName || 'Professeur',
+          teacherCodeId: parsed.teacherCodeId ?? null,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [ratingModalOpen, setRatingModalOpen] = useState(false);
+  const [ratingStars, setRatingStars] = useState<number>(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [ratingSubmitting, setRatingSubmitting] = useState(false);
+  const [ratingError, setRatingError] = useState<string | null>(null);
 
   // Mobile pane & teacher sub-tabs
   const [mobilePane, setMobilePane] = useState<'board' | 'work'>('board');
   const [teacherBoardView, setTeacherBoardView] = useState<'board' | 'draft'>('board');
   const boardSwipeRef = useRef<{ x: number; y: number } | null>(null);
-  const [teacherTab, setTeacherTab] = useState<'submissions' | 'quiz' | 'groups' | 'qa'>(
+  const [teacherTab, setTeacherTab] = useState<'submissions' | 'groups' | 'qa'>(
     'submissions'
   );
-  const [quizModalOpen, setQuizModalOpen] = useState(false);
+  const [visualExprModalOpen, setVisualExprModalOpen] = useState(false);
+  const [geometryModalOpen, setGeometryModalOpen] = useState(false);
+  const [savedGeometryDoc, setSavedGeometryDoc] = useState<GeometryDocument | null>(null);
+  const [videoPickerModalOpen, setVideoPickerModalOpen] = useState(false);
+  const [teacherMediaToken, setTeacherMediaToken] = useState<string | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [showHandwritingLatex, setShowHandwritingLatex] = useState(false);
+  const [handwritingLaunchTarget, setHandwritingLaunchTarget] = useState<{
+    block: BoardLatexBlock;
+    tool: 'write' | 'draw';
+  } | null>(null);
+  const [editingLatexBlockId, setEditingLatexBlockId] = useState<string | null>(null);
+  const [editingLatexDraft, setEditingLatexDraft] = useState('');
+  const [copiedLatexId, setCopiedLatexId] = useState<string | null>(null);
+  const [zoomDrawTool, setZoomDrawTool] = useState<BoardDrawingKind>('freehand');
+  const [zoomDrawColor, setZoomDrawColor] = useState('#38BDF8');
+  const [zoomDrawWidth, setZoomDrawWidth] = useState<number>(3.5);
   const [floorQueueCollapsed, setFloorQueueCollapsed] = useState(false);
   const [handQuestionOpen, setHandQuestionOpen] = useState(false);
   const [quickVoiceOpen, setQuickVoiceOpen] = useState(false);
@@ -282,6 +426,8 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const [boardTargetVisibility, setBoardTargetVisibility] = useState<BoardVisibility>('public');
   const [boardTargetGroupId, setBoardTargetGroupId] = useState<string>('');
   const [boardTargetStudentId, setBoardTargetStudentId] = useState<string>('');
+  const [boardAppendMode, setBoardAppendMode] = useState<boolean>(false);
+  const boardAppendOverrideRef = useRef<boolean | null>(null);
   const [submissionGroupFilter, setSubmissionGroupFilter] = useState<string>('all');
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupLevel, setNewGroupLevel] = useState('');
@@ -298,8 +444,90 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     studentName?: string;
   } | null>(null);
 
-  // Lightbox image zoom state
-  const [zoomImage, setZoomImage] = useState<{ src: string; caption: string } | null>(null);
+  // Lightbox image zoom state (supports multi-page flipping + teacher full-screen drawing annotations)
+  const [zoomImage, setZoomImage] = useState<{
+    src: string;
+    caption: string;
+    pages?: BoardPage[];
+    index?: number;
+    captionPrefix?: string;
+    drawMode?: boolean;
+    editContext?: {
+      visibility: BoardVisibility;
+      targetGroupId?: string;
+      targetStudentId?: string;
+    };
+  } | null>(null);
+  const [studentZoomDrawings, setStudentZoomDrawings] = useState<Record<string, BoardDrawingStroke[]>>({});
+  const [submittingZoomAnnotation, setSubmittingZoomAnnotation] = useState(false);
+  const lightboxDrawingRef = useRef<BoardDrawingOverlayHandle | null>(null);
+
+  useEffect(() => {
+    setStudentZoomDrawings({});
+  }, [room?.code]);
+
+  const submitCompositeAnnotatedBoard = async (
+    baseSrc: string,
+    drawingsToComposite: BoardDrawingStroke[],
+    studentStrokeCount: number
+  ): Promise<boolean> => {
+    if (submittingZoomAnnotation) return false;
+    if (studentStrokeCount <= 0) {
+      showToast(
+        'Entoure ou souligne d’abord une partie du tableau avant d’envoyer au professeur.',
+        'info'
+      );
+      return false;
+    }
+    setSubmittingZoomAnnotation(true);
+    try {
+      const finalImageData = await compositeAnnotatedImage(baseSrc, drawingsToComposite);
+      submitAnswerImage(finalImageData, 'Copie annotée envoyée au professeur !');
+      return true;
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’enregistrer les annotations pour l’envoi.',
+        'danger'
+      );
+      return false;
+    } finally {
+      setSubmittingZoomAnnotation(false);
+    }
+  };
+
+  const openZoomForPages = (
+    pages: BoardPage[],
+    index: number,
+    captionPrefix?: string,
+    startInDrawMode = false,
+    editContext?: {
+      visibility: BoardVisibility;
+      targetGroupId?: string;
+      targetStudentId?: string;
+    }
+  ) => {
+    const safeIdx = Math.max(0, Math.min(pages.length - 1, index));
+    const pg = pages[safeIdx];
+    if (!pg) return;
+    try {
+      if (!document.fullscreenElement) {
+        void document.documentElement.requestFullscreen().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+    setZoomImage({
+      src: pg.imageData,
+      caption: captionPrefix ? `${captionPrefix} · ${pg.title}` : pg.title,
+      pages,
+      index: safeIdx,
+      captionPrefix,
+      drawMode: startInDrawMode,
+      editContext,
+    });
+  };
 
   // Teacher grading inspector state
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
@@ -328,6 +556,11 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const boardCameraInputRef = useRef<HTMLInputElement | null>(null);
   const boardGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const boardPdfInputRef = useRef<HTMLInputElement | null>(null);
+  const [pdfPickerState, setPdfPickerState] = useState<{
+    file: File;
+    defaultAppend: boolean;
+  } | null>(null);
   const answerCameraInputRef = useRef<HTMLInputElement | null>(null);
   const answerGalleryInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -338,6 +571,33 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       // Ignore storage error
     }
   }, [userName]);
+
+  useEffect(() => {
+    if (!prefillCourseRequest) return;
+    const title = `${prefillCourseRequest.subject} : ${prefillCourseRequest.lessonTitle}`.slice(0, 60);
+    setClassTitle(title);
+    setCreateOpenClass(true);
+    linkedFormationRequestIdRef.current = prefillCourseRequest.id;
+    setToast({
+      text: `Séance pré-remplie pour « ${prefillCourseRequest.lessonTitle} ». Cliquez sur Ouvrir un cours pour la lancer !`,
+      tone: 'success',
+    });
+    onClearPrefillCourseRequest?.();
+  }, [prefillCourseRequest, onClearPrefillCourseRequest]);
+
+  useEffect(() => {
+    if (!prefillJoinCode) return;
+    const clean = prefillJoinCode.trim().toUpperCase().slice(0, 4);
+    if (clean) {
+      setJoinCode(clean);
+      setInvitedClassCode(clean);
+      setToast({
+        text: `Code de classe ${clean} prêt ! Entrez votre nom et cliquez sur Accéder au cours.`,
+        tone: 'info',
+      });
+    }
+    onClearPrefillJoinCode?.();
+  }, [prefillJoinCode, onClearPrefillJoinCode]);
 
   const showToast = (text: string, tone: 'info' | 'danger' | 'success' = 'info') => {
     setToast({ text, tone });
@@ -377,21 +637,57 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     connectedPeerIds,
     receivingAudioPeerIds,
     speakingPeerIds,
+    turnProvider,
+    forceTurnRelay,
+    toggleForceTurnRelay,
     toggleMic,
     resetAudioPeers,
     getMixedRecordingStream,
     releaseMixedRecordingStream,
     handleIncomingSignal,
+    handleIncomingAudioPcm,
     handlePeerReset,
     stopAllAudio,
   } = useClassroomAudio({
     roomCode: room?.code ?? null,
     myId: participantId,
     canSpeak: myRole === 'teacher' || Boolean(me?.canSpeak),
-    directPeerId: myRole === 'student' ? (room?.teacherId ?? null) : null,
+    directPeerId: myRole === 'student' && !room?.freeMic ? (room?.teacherId ?? null) : null,
     participants: room?.participants ?? [],
     sendWs,
   });
+
+  const {
+    localCameraStream,
+    remoteCameraStream,
+    fallbackCameraFrame,
+    cameraStarting,
+    cameraError,
+    setCameraError,
+    mirrored: localCameraMirrored,
+    hasMultipleCameras,
+    startCamera,
+    stopCamera,
+    switchCamera,
+    toggleMirrored,
+    handleIncomingVideoSignal,
+    handleIncomingCameraFrame,
+    stopAllVideo,
+  } = useClassroomVideoBroadcast({
+    roomCode: room?.code ?? null,
+    myId: participantId,
+    isTeacher: myRole === 'teacher',
+    teacherId: room?.teacherId ?? null,
+    boardVideo: room?.boardVideo ?? null,
+    participants: room?.participants ?? [],
+    sendWs,
+  });
+
+  useEffect(() => {
+    if (!cameraError) return;
+    setErrorBanner(cameraError);
+    setCameraError(null);
+  }, [cameraError, setCameraError]);
 
   const handlePresenceStatusChange = React.useCallback((status: ScreenStatus) => {
     const code = activeRoomCodeRef.current;
@@ -414,7 +710,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   });
 
   const boardSnapshotRef = useRef<BoardVideoSnapshot>({
-    roomTitle: 'Séance SAPIENS',
+    roomTitle: 'Calcul littéral',
     roomCode: '',
     teacherName: 'Formateur',
     timerLabel: '00:00',
@@ -445,8 +741,27 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const micActiveSyncRef = useRef(micActive);
   micActiveSyncRef.current = micActive;
 
+  const [latexFullscreenOpen, setLatexFullscreenOpen] = useState(false);
+  const [latexZoomLevel, setLatexZoomLevel] = useState<'normal' | 'large' | 'xlarge'>('large');
+  const [recordingModalOpen, setRecordingModalOpen] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (latexFullscreenOpen) setLatexFullscreenOpen(false);
+        if (recordingModalOpen) setRecordingModalOpen(false);
+        if (trainerAttendanceOpen) setTrainerAttendanceOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [latexFullscreenOpen, recordingModalOpen, trainerAttendanceOpen]);
+
   audioSignalHandlerRef.current = handleIncomingSignal;
+  audioPcmHandlerRef.current = handleIncomingAudioPcm;
   audioPeerResetHandlerRef.current = handlePeerReset;
+  videoSignalHandlerRef.current = handleIncomingVideoSignal;
+  cameraFrameHandlerRef.current = handleIncomingCameraFrame;
 
   // Connect & maintain WebSocket connection + check HttpOnly cookie session on startup
   useEffect(() => {
@@ -545,6 +860,45 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             );
           }
 
+          if (msg.role === 'student' && msg.ratingTicket) {
+            setTeacherMediaToken(null);
+            const receipt = {
+              ratingTicket: msg.ratingTicket,
+              roomCode: msg.roomCode,
+              courseTitle: msg.courseTitle || 'Calcul littéral',
+              teacherName: msg.teacherName || 'Professeur',
+              teacherCodeId: msg.teacherCodeId ?? null,
+            };
+            activeStudentRatingReceiptRef.current = receipt;
+          } else if (msg.role === 'teacher') {
+            if (msg.teacherMediaToken) {
+              setTeacherMediaToken(msg.teacherMediaToken);
+            }
+            activeStudentRatingReceiptRef.current = null;
+            const linkedReqId = linkedFormationRequestIdRef.current;
+            const authTok = trainerAuthTokenRef.current;
+            if (linkedReqId && authTok) {
+              linkedFormationRequestIdRef.current = null;
+              fetch(apiUrl(`/api/trainer/formation-requests/${encodeURIComponent(linkedReqId)}/respond`), {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${authTok}`,
+                },
+                body: JSON.stringify({
+                  status: 'scheduled',
+                  roomCode: msg.roomCode,
+                }),
+              })
+                .then(() => {
+                  onFormationRequestUpdatedRef.current?.();
+                })
+                .catch(() => {
+                  // Ignore network failure while updating request badge
+                });
+            }
+          }
+
           if (msg.claimTicket) {
             fetch(apiUrl('/api/classroom/cookie'), {
               method: 'POST',
@@ -560,11 +914,43 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
         }
 
         if (msg.type === 'class:closed') {
+          const closedWasStudent = roleRef.current === 'student';
+          const fallbackReceipt = activeStudentRatingReceiptRef.current;
+          const closedTicket = msg.ratingTicket || fallbackReceipt?.ratingTicket || null;
+          const closedCode = msg.roomCode || fallbackReceipt?.roomCode || null;
+          if (
+            closedWasStudent &&
+            closedTicket &&
+            closedCode &&
+            !ratedRoomCodesRef.current.has(closedCode)
+          ) {
+            const nextPending = {
+              ratingTicket: closedTicket,
+              roomCode: closedCode,
+              courseTitle: msg.courseTitle || fallbackReceipt?.courseTitle || 'Calcul littéral',
+              teacherName: msg.teacherName || fallbackReceipt?.teacherName || 'Professeur',
+              teacherCodeId: msg.teacherCodeId ?? fallbackReceipt?.teacherCodeId ?? null,
+            };
+            setPendingRatingSession(nextPending);
+            try {
+              sessionStorage.setItem('sapiens_pending_rating_v1', JSON.stringify(nextPending));
+            } catch {
+              // ignore
+            }
+            setRatingStars(5);
+            setRatingComment('');
+            setRatingError(null);
+            setRatingModalOpen(true);
+          }
+          activeStudentRatingReceiptRef.current = null;
           activeRoomCodeRef.current = null;
           roleRef.current = null;
           setMyRole(null);
+          setTeacherMediaToken(null);
+          setVideoPickerModalOpen(false);
           setRoom(null);
           stopAllAudio();
+          stopAllVideo();
           showToast(msg.message, 'info');
           fetch(apiUrl('/api/classroom/logout'), {
             method: 'POST',
@@ -579,8 +965,23 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
           return;
         }
 
+        if (msg.type === 'class:audio_pcm') {
+          audioPcmHandlerRef.current?.(msg.fromId, msg.sampleRate, msg.pcmBase64);
+          return;
+        }
+
         if (msg.type === 'class:rtc_reset') {
           audioPeerResetHandlerRef.current?.(msg.participantId);
+          return;
+        }
+
+        if (msg.type === 'class:video_signal') {
+          videoSignalHandlerRef.current?.(msg.fromId, msg.signal);
+          return;
+        }
+
+        if (msg.type === 'class:camera_frame') {
+          cameraFrameHandlerRef.current?.(msg.fromId, msg.frameData);
           return;
         }
 
@@ -604,6 +1005,16 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
 
         if (msg.type === 'class:state') {
           const nextRoom = msg.room;
+          if (
+            activeStudentRatingReceiptRef.current &&
+            activeStudentRatingReceiptRef.current.roomCode === nextRoom.code
+          ) {
+            activeStudentRatingReceiptRef.current = {
+              ...activeStudentRatingReceiptRef.current,
+              courseTitle: nextRoom.title || activeStudentRatingReceiptRef.current.courseTitle,
+              teacherName: nextRoom.teacherName || activeStudentRatingReceiptRef.current.teacherName,
+            };
+          }
           const handsCount = nextRoom.participants.filter((p) => p.handRaised).length;
           const subsCount = nextRoom.submissions.length;
           const msgsCount = nextRoom.messages.length;
@@ -829,13 +1240,14 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
         ? Math.round(plannedDurationMin)
         : null;
 
+    void unlockPlayback();
     const cleanName = userName.trim() || 'Professeur';
     if (!userName.trim()) setUserName(cleanName);
     sendWs({
       type: 'class:create',
       participantId,
       name: cleanName,
-      title: classTitle.trim() || 'Séance SAPIENS',
+      title: classTitle.trim() || 'Calcul littéral',
       isOpen: createOpenClass,
       scheduledStartAt,
       plannedDurationMin: safeDuration,
@@ -903,6 +1315,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const handleJoinOpenClass = (code: string) => {
     const validName = validateParticipantName();
     if (!validName) return;
+    void unlockPlayback();
     sendWs({
       type: 'class:join',
       roomCode: code,
@@ -920,6 +1333,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       setErrorBanner('Saisis le code à 4 caractères donné par ton professeur.');
       return;
     }
+    void unlockPlayback();
     sendWs({
       type: 'class:join',
       roomCode: cleanCode,
@@ -941,6 +1355,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       setErrorBanner('Indique le code classe (4 caractères) et ton PIN professeur (4 chiffres).');
       return;
     }
+    void unlockPlayback();
     sendWs({
       type: 'class:resume_teacher',
       roomCode: cleanCode,
@@ -952,6 +1367,8 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
 
   // Leave view temporarily without stopping class (or clear cookie for students)
   const handleLeaveView = () => {
+    const leavingRole = myRole;
+    const receipt = activeStudentRatingReceiptRef.current;
     if (room) {
       sendWs({ type: 'class:leave', roomCode: room.code });
     }
@@ -962,20 +1379,128 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     setSelectedStudentId(null);
     setClassMenuOpen(false);
     setTeacherBoardView('board');
+    setTeacherMediaToken(null);
+    setVideoPickerModalOpen(false);
     stopAllAudio();
-    if (myRole !== 'teacher') {
+    stopAllVideo();
+    if (leavingRole !== 'teacher') {
       fetch(apiUrl('/api/classroom/logout'), {
         method: 'POST',
         credentials: 'include',
         headers: { 'X-Requested-With': 'XMLHttpRequest' },
       }).catch(() => {});
+      if (receipt && !ratedRoomCodesRef.current.has(receipt.roomCode)) {
+        setPendingRatingSession(receipt);
+        try {
+          sessionStorage.setItem('sapiens_pending_rating_v1', JSON.stringify(receipt));
+        } catch {
+          // ignore
+        }
+        setRatingStars(5);
+        setRatingComment('');
+        setRatingError(null);
+        setRatingModalOpen(true);
+      }
     }
+    activeStudentRatingReceiptRef.current = null;
     sendWs({ type: 'class:list_open' });
+  };
+
+  const handleSubmitCourseRating = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingRatingSession) return;
+    setRatingSubmitting(true);
+    setRatingError(null);
+    try {
+      const res = await fetch(apiUrl('/api/classroom/ratings'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          ratingTicket: pendingRatingSession.ratingTicket,
+          rating: ratingStars,
+          comment: ratingComment.trim(),
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setRatingError(data.error || 'Impossible d’enregistrer la note pour le moment.');
+        setRatingSubmitting(false);
+        return;
+      }
+      ratedRoomCodesRef.current.add(pendingRatingSession.roomCode);
+      setPendingRatingSession(null);
+      try {
+        sessionStorage.removeItem('sapiens_pending_rating_v1');
+      } catch {
+        // ignore
+      }
+      setRatingModalOpen(false);
+      setRatingComment('');
+      showToast('Merci ! Votre note de cours a bien été enregistrée.', 'success');
+    } catch {
+      setRatingError('Connexion au serveur impossible pour enregistrer la note.');
+    } finally {
+      setRatingSubmitting(false);
+    }
   };
 
   // Teacher explicitly terminates the classroom session
   const handleCloseClass = () => {
     if (!room) return;
+    if (auth.currentUser?.emailVerified && room.teacherCodeId?.startsWith('fb-')) {
+      const now = Date.now();
+      const groupNameById = new Map((room.groups || []).map((g) => [g.id, g.name]));
+      const subByStudent = new Map((room.submissions || []).map((s) => [s.studentId, s]));
+      const snapshot: TrainingSessionRecord = {
+        roomCode: room.code,
+        courseTitle: room.title || 'Calcul littéral',
+        teacherName: room.teacherName || 'Formateur',
+        teacherCodeId: room.teacherCodeId ?? null,
+        isOpen: Boolean(room.isOpen),
+        startedAt: room.createdAt ?? room.participants[0]?.joinedAt ?? now,
+        endedAt: now,
+        status: 'completed',
+        plannedDurationMin: room.plannedDurationMin ?? null,
+        attendees: room.participants
+          .filter((p) => p.role === 'student')
+          .map((p) => {
+            const sub = subByStudent.get(p.id);
+            const joinedAt = p.joinedAt || now;
+            const lastSeenAt = Math.max(joinedAt, p.lastSeenAt ?? now);
+            const msgQuestions = (room.messages || [])
+              .filter((m) => m.senderId === p.id && m.senderRole === 'student' && m.text.trim())
+              .map((m) => m.text.trim());
+            const allQuestions = Array.from(
+              new Set([...(p.handQuestionsHistory || []), p.handQuestion, ...msgQuestions].filter(Boolean))
+            ).slice(0, 15);
+            return {
+              participantId: p.id,
+              studentName: p.name || 'Élève',
+              groupName: (p.groupId ? groupNameById.get(p.groupId) : null) ?? sub?.groupName ?? null,
+              joinedAt,
+              lastSeenAt,
+              durationMinutes: Math.max(1, Math.round((lastSeenAt - joinedAt) / 60_000)),
+              presenceConfirmed: Boolean(p.lastPresenceAckAt),
+              lastPresenceAckAt: p.lastPresenceAckAt ?? null,
+              screenAwayCount: p.screenAwayCount ?? 0,
+              handRaisedCount: p.handRaisedCount ?? (p.handRaised ? 1 : 0),
+              questions: allQuestions,
+              spokeInClass: Boolean(p.spokeInClass || p.micActive),
+              submittedCopy: Boolean(sub),
+              submissionStatus: sub ? sub.status : 'none',
+              grade: sub ? sub.grade : '',
+              remark: sub ? sub.remark : '',
+              rating: null,
+              ratingComment: '',
+            };
+          }),
+      };
+      void syncTrainingSessionToFirestore(snapshot).catch(() => {});
+    }
     sendWs({ type: 'class:close', roomCode: room.code });
     setConfirmCloseClass(false);
     setClassMenuOpen(false);
@@ -983,8 +1508,11 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     activeRoomCodeRef.current = null;
     roleRef.current = null;
     setMyRole(null);
+    setTeacherMediaToken(null);
+    setVideoPickerModalOpen(false);
     setRoom(null);
     stopAllAudio();
+    stopAllVideo();
     fetch(apiUrl('/api/classroom/logout'), {
       method: 'POST',
       credentials: 'include',
@@ -1007,7 +1535,11 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     }
   };
 
-  const publishBoardImage = (imageData: string, defaultTitle = 'Exercice au tableau') => {
+  const publishBoardImage = (
+    imageData: string,
+    defaultTitle = 'Exercice au tableau',
+    forceAppend?: boolean
+  ) => {
     if (!room) return;
     if (boardTargetVisibility === 'group' && !boardTargetGroupId) {
       setErrorBanner('Crée ou choisis un sous-groupe destinataire pour cet exercice.');
@@ -1017,14 +1549,48 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       setErrorBanner('Choisis l’élève destinataire du tableau privé.');
       return;
     }
+    const existingTarget =
+      boardTargetVisibility === 'group'
+        ? room.groupExercises?.[boardTargetGroupId]
+        : boardTargetVisibility === 'private'
+          ? room.privateExercises?.[boardTargetStudentId]
+          : room.exercise;
+    const override = boardAppendOverrideRef.current;
+    boardAppendOverrideRef.current = null;
+    const shouldAppend =
+      typeof forceAppend === 'boolean'
+        ? forceAppend
+        : override !== null
+          ? override
+          : boardAppendMode && Boolean(existingTarget);
+
     sendWs({
       type: 'class:set_exercise',
       roomCode: room.code,
       title: exerciseTitleInput.trim() || defaultTitle,
       imageData,
+      append: shouldAppend,
       visibility: boardTargetVisibility,
       targetGroupId: boardTargetVisibility === 'group' ? boardTargetGroupId : undefined,
       targetStudentId: boardTargetVisibility === 'private' ? boardTargetStudentId : undefined,
+    });
+  };
+
+  const handleToggleLiveCamera = async () => {
+    if (!room || myRole !== 'teacher') return;
+    if (room.boardVideo?.kind === 'camera') {
+      sendWs({ type: 'class:clear_board_video', roomCode: room.code });
+      stopCamera();
+      return;
+    }
+    const res = await startCamera();
+    if (!res.ok) return;
+    sendWs({
+      type: 'class:set_board_video',
+      roomCode: room.code,
+      kind: 'camera',
+      facingMode: res.facingMode,
+      mirrored: res.mirrored,
     });
   };
 
@@ -1076,7 +1642,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     });
   };
 
-  const submitAnswerImage = (imageData: string) => {
+  const submitAnswerImage = (imageData: string, toastMessage = 'Ta photo a été envoyée au professeur !') => {
     if (!room) return;
     const sent = sendWs({
       type: 'class:submit_answer',
@@ -1084,7 +1650,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       imageData,
     });
     if (sent) {
-      showToast('Ta photo a été envoyée au professeur !', 'success');
+      showToast(toastMessage, 'success');
     }
   };
 
@@ -1092,10 +1658,109 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     e: React.ChangeEvent<HTMLInputElement>,
     target: 'board' | 'answer'
   ) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) {
+      if (target === 'board') boardAppendOverrideRef.current = null;
+      return;
+    }
 
+    if (target === 'board') {
+      const pdfFile = files.find(
+        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+      );
+      if (pdfFile) {
+        if (!room) {
+          boardAppendOverrideRef.current = null;
+          return;
+        }
+        if (boardTargetVisibility === 'group' && !boardTargetGroupId) {
+          boardAppendOverrideRef.current = null;
+          setErrorBanner('Crée ou choisis un sous-groupe destinataire avant d’importer un PDF.');
+          return;
+        }
+        if (boardTargetVisibility === 'private' && !boardTargetStudentId) {
+          boardAppendOverrideRef.current = null;
+          setErrorBanner('Choisis l’élève destinataire avant d’importer un PDF.');
+          return;
+        }
+        const existingTarget =
+          boardTargetVisibility === 'group'
+            ? room.groupExercises?.[boardTargetGroupId]
+            : boardTargetVisibility === 'private'
+              ? room.privateExercises?.[boardTargetStudentId]
+              : room.exercise;
+        const override = boardAppendOverrideRef.current;
+        boardAppendOverrideRef.current = null;
+        const shouldAppend =
+          override !== null ? override : boardAppendMode && Boolean(existingTarget);
+        setPdfPickerState({ file: pdfFile, defaultAppend: shouldAppend });
+        return;
+      }
+    }
+
+    if (target === 'board' && files.length > 1) {
+      if (!room) return;
+      if (boardTargetVisibility === 'group' && !boardTargetGroupId) {
+        boardAppendOverrideRef.current = null;
+        setErrorBanner('Crée ou choisis un sous-groupe destinataire avant d’importer plusieurs pages.');
+        return;
+      }
+      if (boardTargetVisibility === 'private' && !boardTargetStudentId) {
+        boardAppendOverrideRef.current = null;
+        setErrorBanner('Choisis l’élève destinataire avant d’importer plusieurs pages.');
+        return;
+      }
+      setCompressingBoard(true);
+      try {
+        const selectedFiles = files.slice(0, 15);
+        const existingTarget =
+          boardTargetVisibility === 'group'
+            ? room.groupExercises?.[boardTargetGroupId]
+            : boardTargetVisibility === 'private'
+              ? room.privateExercises?.[boardTargetStudentId]
+              : room.exercise;
+        const firstOverride = boardAppendOverrideRef.current;
+        boardAppendOverrideRef.current = null;
+        const firstAppend =
+          firstOverride !== null ? firstOverride : boardAppendMode && Boolean(existingTarget);
+        const baseTitle = exerciseTitleInput.trim();
+        let uploadedCount = 0;
+
+        for (let i = 0; i < selectedFiles.length; i += 1) {
+          const compressed = await compressImageFile(selectedFiles[i], {
+            maxDimension: 1400,
+            quality: 0.82,
+          });
+          const pageTitle = baseTitle
+            ? `${baseTitle} (${i + 1})`
+            : `Page ${i + 1}`;
+          sendWs({
+            type: 'class:set_exercise',
+            roomCode: room.code,
+            title: pageTitle,
+            imageData: compressed,
+            append: i === 0 ? firstAppend : true,
+            visibility: boardTargetVisibility,
+            targetGroupId: boardTargetVisibility === 'group' ? boardTargetGroupId : undefined,
+            targetStudentId: boardTargetVisibility === 'private' ? boardTargetStudentId : undefined,
+          });
+          uploadedCount += 1;
+        }
+        if (uploadedCount > 0) {
+          showToast(`${uploadedCount} pages ajoutées au tableau !`, 'success');
+        }
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : 'Impossible de charger ces images.'
+        );
+      } finally {
+        setCompressingBoard(false);
+      }
+      return;
+    }
+
+    const file = files[0];
     if (target === 'board') setCompressingBoard(true);
     else setCompressingAnswer(true);
 
@@ -1106,6 +1771,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       });
       setEditorState({ mode: target, src: compressed });
     } catch (err) {
+      if (target === 'board') boardAppendOverrideRef.current = null;
       setErrorBanner(
         err instanceof Error ? err.message : 'Impossible de charger cette image.'
       );
@@ -1235,6 +1901,15 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     });
   };
 
+  const handleToggleFreeMic = () => {
+    if (!room) return;
+    sendWs({
+      type: 'class:set_free_mic',
+      roomCode: room.code,
+      enabled: !room.freeMic,
+    });
+  };
+
   const handleSendTeacherReply = (e: React.FormEvent) => {
     e.preventDefault();
     if (!room || !teacherReplyText.trim()) return;
@@ -1283,6 +1958,46 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     if (next) playNotifySound();
   };
 
+  const trainerAttendanceModal =
+    portalRole === 'trainer' && trainerAttendanceOpen ? (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="trainer-attendance-modal-title"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-6"
+      >
+        <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-[#131C31] border border-[#26334D] text-[#F8FAFC] overflow-hidden shadow-2xl">
+          <div className="px-5 py-4 border-b border-[#1E293B] flex items-center justify-between gap-4 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <UserCheck className="w-5 h-5 text-[#34D399] shrink-0" />
+              <div className="min-w-0">
+                <h2
+                  id="trainer-attendance-modal-title"
+                  className="text-base sm:text-lg font-display font-bold truncate"
+                >
+                  Suivi des formations &amp; participants
+                </h2>
+                <p className="text-xs text-[#94A3B8] truncate">
+                  Liste des apprenants ayant suivi vos cours, assiduité, copies, remarques et évaluations
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTrainerAttendanceOpen(false)}
+              aria-label="Fermer"
+              className="p-1.5 rounded-lg text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#1E293B] transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="p-4 sm:p-5 overflow-y-auto">
+            <TrainingParticipantsPanel mode="trainer" authToken={trainerAuthToken} />
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   // OFFLINE GUARD
   if (!isOnline) {
     return (
@@ -1295,15 +2010,29 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             Connexion requise pour la Classe à distance
           </h2>
           <p className="text-sm text-[#CBD5E1] leading-relaxed">
-            La salle virtuelle nécessite une connexion Internet. Le mode <strong>Solo</strong> reste disponible hors ligne.
+            {portalRole === 'trainer' && onOpenTutorialStudio
+              ? 'La salle en direct nécessite Internet. Vous pouvez créer des vidéos explicatives hors ligne avec le Générateur de Tuto.'
+              : 'La salle virtuelle nécessite une connexion Internet. Le mode Solo reste disponible hors ligne.'}
           </p>
-          <button
-            type="button"
-            onClick={onBackToSolo}
-            className="w-full py-2.5 px-4 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-sm font-semibold transition-colors cursor-pointer"
-          >
-            Retour au mode Solo
-          </button>
+          <div className="space-y-2.5">
+            {portalRole === 'trainer' && onOpenTutorialStudio && (
+              <button
+                type="button"
+                onClick={onOpenTutorialStudio}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Video className="w-4 h-4" />
+                <span>Ouvrir le Générateur de Tuto (hors ligne)</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBackToSolo}
+              className="w-full py-2.5 px-4 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-sm font-semibold transition-colors cursor-pointer"
+            >
+              Retour au mode Solo
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1342,6 +2071,48 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             </div>
           )}
 
+          {portalRole !== 'trainer' && pendingRatingSession && !ratingModalOpen && (
+            <div className="rounded-2xl bg-[#451A03]/45 border border-[#F59E0B]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Star className="w-5 h-5 text-[#FBBF24] fill-[#FBBF24] shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-bold text-[#FEF3C7] truncate">
+                    Comment était le cours « {pendingRatingSession.courseTitle} » ?
+                  </div>
+                  <div className="text-[11px] text-[#FDE68A]/85 truncate">
+                    Avec {pendingRatingSession.teacherName} · Ajoutez une note en 5 secondes
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRatingError(null);
+                    setRatingModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold cursor-pointer"
+                >
+                  Noter le cours
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingRatingSession(null);
+                    try {
+                      sessionStorage.removeItem('sapiens_pending_rating_v1');
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-[#0B1120] border border-[#334155] text-[#94A3B8] hover:text-white text-xs cursor-pointer"
+                >
+                  Fermer
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* User Name */}
           <div
             className={`rounded-2xl bg-[#131C31] border p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 transition-all ${
@@ -1374,9 +2145,8 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             </span>
           </div>
 
-          <div className={`grid grid-cols-1 ${portalRole === 'trainer' ? 'md:grid-cols-2' : ''} gap-4`}>
-            {/* Teacher Create — hidden for students */}
-            {portalRole === 'trainer' && (
+          {/* Teacher Create (visible only to trainers) */}
+          {portalRole === 'trainer' && (
             <form
               onSubmit={handleCreateClass}
               className="rounded-2xl bg-[#131C31] border border-[#26334D] p-5 flex flex-col justify-between space-y-4"
@@ -1391,7 +2161,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                       Espace Professeur
                     </h2>
                     <p className="text-xs text-[#94A3B8]">
-                      Tableaux public &amp; privés, chrono, annotations &amp; audio
+                      Tableaux public &amp; privés, chrono, annotations, audio &amp; lien de partage direct
                     </p>
                   </div>
                 </div>
@@ -1599,111 +2369,147 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   </span>
                   <ArrowRight className="w-5 h-5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setResumeOpen((p) => !p)}
-                  className="w-full py-2 px-3 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#26334D] text-xs font-semibold text-[#38BDF8] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <KeyRound className="w-3.5 h-3.5" />
-                  <span>Reprendre une classe déjà ouverte (Code + PIN)</span>
-                </button>
-                {onOpenTrainerProfiles && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                   <button
                     type="button"
-                    onClick={() => onOpenTrainerProfiles({ mode: 'editor' })}
-                    className="w-full py-2 px-3 rounded-xl bg-[#2E1065]/40 hover:bg-[#4C1D95]/60 border border-[#A78BFA]/45 text-xs font-semibold text-[#DDD6FE] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    onClick={() => setResumeOpen((p) => !p)}
+                    className="py-2 px-3 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#26334D] text-xs font-semibold text-[#38BDF8] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    <Youtube className="w-3.5 h-3.5 text-[#EF4444]" />
-                    <span>Mon profil formateur &amp; aperçus YouTube</span>
+                    <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                    <span>Reprendre (Code + PIN)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrainerAttendanceOpen(true)}
+                    className="py-2 px-3 rounded-xl bg-[#064E3B]/45 hover:bg-[#065F46]/70 border border-[#34D399]/45 text-xs font-semibold text-[#A7F3D0] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <UserCheck className="w-3.5 h-3.5 text-[#34D399] shrink-0" />
+                    <span>Suivi &amp; Participants</span>
+                  </button>
+                  {onOpenTrainerProfiles && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTrainerProfiles({ mode: 'editor' })}
+                      className="py-2 px-3 rounded-xl bg-[#2E1065]/40 hover:bg-[#4C1D95]/60 border border-[#A78BFA]/45 text-xs font-semibold text-[#DDD6FE] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Youtube className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+                      <span>Mon profil &amp; vidéos</span>
+                    </button>
+                  )}
+                  {onOpenFormationRequests && (
+                    <button
+                      type="button"
+                      onClick={onOpenFormationRequests}
+                      className="py-2 px-3 rounded-xl bg-[#0C4A6E]/45 hover:bg-[#0C4A6E]/75 border border-[#38BDF8]/45 text-xs font-semibold text-[#BAE6FD] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Lightbulb className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                      <span>
+                        Demandes élèves
+                        {openFormationRequestsCount > 0 ? ` (${openFormationRequestsCount})` : ''}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {onOpenTutorialStudio && (
+                  <button
+                    type="button"
+                    onClick={onOpenTutorialStudio}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#1E1B4B]/70 hover:bg-[#312E81]/80 border border-[#818CF8]/45 text-xs sm:text-sm font-bold text-[#E0E7FF] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Video className="w-4 h-4 text-[#A5B4FC] shrink-0" />
+                    <span>Générateur de Tuto Vidéo (fonctionne aussi hors ligne)</span>
                   </button>
                 )}
               </div>
             </form>
-            )}
+          )}
 
-            {/* Student Join */}
-            <form
-              onSubmit={handleJoinClass}
-              className="rounded-2xl bg-[#131C31] border border-[#26334D] p-5 flex flex-col justify-between space-y-4"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <div className="w-9 h-9 rounded-xl bg-[#064E3B]/60 border border-[#34D399]/40 flex items-center justify-center">
-                    <Camera className="w-5 h-5 text-[#34D399]" />
-                  </div>
-                  <div>
-                    <h2 className="text-base font-display font-bold text-[#F8FAFC]">
-                      Espace Élève (Participant)
-                    </h2>
-                    <p className="text-xs text-[#94A3B8]">
-                      Rogner sa copie, recevoir les remarques &amp; écouter le prof
-                    </p>
-                  </div>
+          {/* Direct Invite Link Banner (when arriving via /?class=CODE) */}
+          {portalRole !== 'trainer' && invitedClassCode.length >= 4 && (
+            <div className="rounded-2xl bg-[#0C4A6E]/45 border border-[#38BDF8]/65 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#0284C7] text-white flex items-center justify-center shrink-0">
+                  <Link2 className="w-4 h-4" />
                 </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="class-code-input" className="text-xs font-semibold text-[#CBD5E1]">
-                    Code de la classe :
-                  </label>
-                  <input
-                    id="class-code-input"
-                    type="text"
-                    maxLength={4}
-                    value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                    placeholder="EX. : K4M9"
-                    className="w-full px-4 py-3.5 rounded-xl bg-[#0B1120] border border-[#334155] focus:border-[#34D399] outline-none font-mono text-2xl font-bold tracking-[0.25em] text-center text-[#F8FAFC] uppercase placeholder:text-[#475569] placeholder:tracking-normal placeholder:text-base"
-                  />
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-bold text-[#F8FAFC]">
+                    Invitation directe au cours <span className="font-mono text-[#38BDF8]">{invitedClassCode}</span>
+                  </div>
+                  <div className="text-xs text-[#BAE6FD] truncate">
+                    Entrez votre prénom ci-dessus puis cliquez pour entrer immédiatement.
+                  </div>
                 </div>
               </div>
-
               <button
-                type="submit"
+                type="button"
                 disabled={!wsConnected}
-                className="w-full min-h-[54px] py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#059669] to-[#10B981] hover:from-[#10B981] hover:to-[#34D399] disabled:opacity-50 text-white text-base font-bold shadow-lg shadow-[#059669]/25 inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+                onClick={() => handleJoinOpenClass(invitedClassCode)}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#059669] hover:bg-[#10B981] disabled:opacity-50 text-white text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <span>Accéder au cours avec le code</span>
-                <ArrowRight className="w-5 h-5" />
+                <span>Accéder au cours</span>
+                <ArrowRight className="w-4 h-4" />
               </button>
-            </form>
-          </div>
+            </div>
+          )}
 
-          {/* Open Classrooms Directory (No Access Code Required) */}
-          <div className="rounded-2xl bg-[#131C31] border border-[#26334D] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-[#34D399]" />
-                <h2 className="text-base font-display font-bold text-[#F8FAFC]">
-                  Prochains cours &amp; salons ouverts (sans code)
-                </h2>
+          {/* Featured Open Classrooms Directory (No Access Code Required) */}
+          <div className="rounded-2xl bg-[#131C31] border-2 border-[#10B981]/45 p-5 sm:p-6 space-y-4 shadow-xl shadow-black/25">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#064E3B]/75 border border-[#34D399]/50 flex items-center justify-center shrink-0">
+                  <Globe className="w-5 h-5 text-[#34D399]" />
+                </div>
+                <div>
+                  <h2 className="text-base sm:text-lg font-display font-bold text-[#F8FAFC]">
+                    Accéder au cours (cours ouverts sans code)
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Rejoignez un cours en direct en un clic · {openClassrooms.length} cours disponible{openClassrooms.length > 1 ? 's' : ''}
+                  </p>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenFormationRequests && portalRole !== 'trainer' && (
+                  <button
+                    type="button"
+                    onClick={onOpenFormationRequests}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0C4A6E]/60 hover:bg-[#0284C7] border border-[#38BDF8]/45 text-xs font-semibold text-[#BAE6FD] hover:text-white cursor-pointer"
+                  >
+                    <Lightbulb className="w-3.5 h-3.5" />
+                    <span>
+                      Demander une formation
+                      {openFormationRequestsCount > 0 ? ` (${openFormationRequestsCount})` : ''}
+                    </span>
+                  </button>
+                )}
                 {onOpenTrainerProfiles && (
                   <button
                     type="button"
                     onClick={() => onOpenTrainerProfiles({ mode: 'directory', trainerId: null })}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B1120] hover:bg-[#1E293B] border border-[#334155] hover:border-[#38BDF8] text-xs font-semibold text-[#E2E8F0] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#334155] hover:border-[#38BDF8] text-xs font-semibold text-[#E2E8F0] cursor-pointer"
                   >
                     <Youtube className="w-3.5 h-3.5 text-[#EF4444]" />
                     <span>Profils formateurs &amp; vidéos</span>
                   </button>
                 )}
-                <span className="text-xs text-[#94A3B8] tabular-nums">
-                  {openClassrooms.length} cours
-                </span>
               </div>
             </div>
 
             {openClassrooms.length > 0 && userName.trim().length < 2 && (
-              <div className="rounded-xl bg-[#451A03]/55 border border-[#F59E0B]/50 px-3 py-2 text-xs font-medium text-[#FDE68A]">
+              <div className="rounded-xl bg-[#451A03]/55 border border-[#F59E0B]/50 px-3.5 py-2 text-xs font-medium text-[#FDE68A]">
                 Indique d&apos;abord ton nom ou prénom en haut de la page pour pouvoir entrer dans un cours ouvert.
               </div>
             )}
 
             {openClassrooms.length === 0 ? (
-              <p className="text-xs text-[#94A3B8]">
-                Aucun cours ouvert sans code pour le moment. Un professeur peut activer « Salon ouvert » lors de la création.
-              </p>
+              <div className="rounded-xl bg-[#0B1120]/70 border border-[#26334D] p-5 text-center space-y-1.5">
+                <p className="text-sm font-semibold text-[#CBD5E1]">
+                  Aucun cours ouvert sans code pour le moment.
+                </p>
+                <p className="text-xs text-[#94A3B8]">
+                  Dès qu&apos;un formateur ouvre un cours public, il apparaît ici automatiquement.
+                </p>
+              </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {openClassrooms.map((cls) => {
@@ -1711,7 +2517,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   return (
                     <div
                       key={cls.code}
-                      className="rounded-2xl bg-gradient-to-br from-[#0F1B33] to-[#0B1120] border border-[#2D3E5E] hover:border-[#34D399]/70 p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-lg shadow-black/25 transition-colors"
+                      className="rounded-2xl bg-gradient-to-br from-[#0F1B33] to-[#0B1120] border border-[#2D3E5E] hover:border-[#34D399]/75 p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-lg shadow-black/25 transition-colors"
                     >
                       <div className="space-y-2.5">
                         <div className="flex items-start justify-between gap-2">
@@ -1719,35 +2525,38 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                             <div className="text-base sm:text-lg font-display font-bold text-[#F8FAFC] leading-snug">
                               {cls.title}
                             </div>
-                            <div className="text-xs text-[#94A3B8] mt-0.5 flex flex-wrap items-center gap-1.5">
-                              <span>
-                                {cls.teacherName} · {cls.studentCount} élève
-                                {cls.studentCount > 1 ? 's' : ''} inscrit
-                                {cls.studentCount > 1 ? 's' : ''}
+                            <div className="text-xs text-[#94A3B8] mt-1 flex flex-wrap items-center gap-1.5">
+                              <span>{cls.teacherName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">
+                                {cls.studentCount} élève{cls.studentCount > 1 ? 's' : ''}
                               </span>
+                              {cls.plannedDurationMin && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{formatCourseDuration(cls.plannedDurationMin)}</span>
+                                </>
+                              )}
                               {onOpenTrainerProfiles && cls.teacherCodeId && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onOpenTrainerProfiles({
-                                      mode: 'directory',
-                                      trainerId: cls.teacherCodeId ?? null,
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8] hover:underline cursor-pointer"
-                                >
-                                  <Youtube className="w-3 h-3 text-[#EF4444]" />
-                                  <span>Profil &amp; vidéos</span>
-                                </button>
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenTrainerProfiles({
+                                        mode: 'directory',
+                                        trainerId: cls.teacherCodeId ?? null,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#38BDF8] hover:underline cursor-pointer"
+                                  >
+                                    <Youtube className="w-3 h-3 text-[#EF4444]" />
+                                    <span>Profil &amp; vidéos</span>
+                                  </button>
+                                </>
                               )}
                             </div>
                           </div>
-                          {cls.plannedDurationMin && (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#4C1D95]/50 border border-[#A78BFA]/40 text-xs font-semibold text-[#DDD6FE] whitespace-nowrap shrink-0">
-                              <Hourglass className="w-3.5 h-3.5" />
-                              {formatCourseDuration(cls.plannedDurationMin)}
-                            </span>
-                          )}
                         </div>
 
                         {isUpcoming && cls.scheduledStartAt ? (
@@ -1789,6 +2598,47 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               </div>
             )}
           </div>
+
+          {/* Compact Join with Code Card at the bottom */}
+          <form
+            onSubmit={handleJoinClass}
+            className="rounded-xl bg-[#131C31]/80 border border-[#26334D] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <KeyRound className="w-4 h-4 text-[#94A3B8] shrink-0" />
+              <div className="min-w-0">
+                <label
+                  htmlFor="class-code-input"
+                  className="block text-xs font-semibold text-[#E2E8F0]"
+                >
+                  Accéder au cours avec un code privé
+                </label>
+                <p className="text-[11px] text-[#94A3B8] truncate">
+                  Si votre professeur vous a transmis un code à 4 caractères
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                id="class-code-input"
+                type="text"
+                maxLength={4}
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                placeholder="K4M9"
+                className="w-28 px-3 py-2 rounded-lg bg-[#0B1120] border border-[#334155] focus:border-[#34D399] outline-none font-mono text-sm font-bold tracking-[0.2em] text-center text-[#F8FAFC] uppercase placeholder:text-[#475569] placeholder:tracking-normal"
+              />
+              <button
+                type="submit"
+                disabled={!wsConnected}
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-[#1E293B] hover:bg-[#059669] border border-[#334155] hover:border-[#34D399] disabled:opacity-50 text-xs sm:text-sm font-semibold text-[#F8FAFC] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <span>Accéder avec le code</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </form>
 
           {/* Resume Teacher Class Panel */}
           {portalRole === 'trainer' && resumeOpen && (
@@ -1835,6 +2685,132 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             </form>
           )}
         </div>
+
+        {/* Post-Session Student Course Rating Modal */}
+        {ratingModalOpen && pendingRatingSession && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="course-rating-modal-title"
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <form
+              onSubmit={handleSubmitCourseRating}
+              className="w-full max-w-md rounded-2xl bg-[#131C31] border border-[#334155] shadow-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#FBBF24]">
+                    <Star className="w-3.5 h-3.5 fill-[#FBBF24]" />
+                    <span>Évaluation de la séance</span>
+                  </span>
+                  <h2
+                    id="course-rating-modal-title"
+                    className="text-lg font-display font-bold text-[#F8FAFC] mt-0.5"
+                  >
+                    {pendingRatingSession.courseTitle}
+                  </h2>
+                  <p className="text-xs text-[#94A3B8]">
+                    Formateur : {pendingRatingSession.teacherName}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRatingModalOpen(false)}
+                  aria-label="Fermer"
+                  className="p-1.5 rounded-lg bg-[#0B1120] border border-[#334155] text-[#94A3B8] hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-[#0B1120] border border-[#26334D] p-3.5 space-y-2 text-center">
+                <div className="text-xs font-semibold text-[#CBD5E1]">
+                  Quelle note donnez-vous à ce cours ?
+                </div>
+                <div className="flex items-center justify-center gap-2">
+                  {[1, 2, 3, 4, 5].map((value) => {
+                    const active = value <= ratingStars;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => setRatingStars(value)}
+                        aria-label={`${value} étoile${value > 1 ? 's' : ''}`}
+                        className="p-1.5 rounded-lg hover:bg-[#1E293B] transition-transform active:scale-95 cursor-pointer"
+                      >
+                        <Star
+                          className={`w-8 h-8 transition-colors ${
+                            active
+                              ? 'text-[#FBBF24] fill-[#FBBF24]'
+                              : 'text-[#475569]'
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-xs font-bold text-[#FDE68A]">
+                  {ratingStars === 5
+                    ? '5/5 · Excellent cours !'
+                    : ratingStars === 4
+                      ? '4/5 · Très bien'
+                      : ratingStars === 3
+                        ? '3/5 · Bien'
+                        : ratingStars === 2
+                          ? '2/5 · Passable'
+                          : '1/5 · À améliorer'}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="course-rating-comment"
+                  className="text-xs font-semibold text-[#CBD5E1]"
+                >
+                  Votre avis (optionnel) :
+                </label>
+                <textarea
+                  id="course-rating-comment"
+                  rows={3}
+                  maxLength={350}
+                  value={ratingComment}
+                  onChange={(e) => setRatingComment(e.target.value)}
+                  placeholder="Explications claires, rythme, exercices…"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0B1120] border border-[#334155] focus:border-[#38BDF8] outline-none text-xs sm:text-sm text-[#F8FAFC] resize-none"
+                />
+                <div className="text-[10px] text-[#64748B] text-right tabular-nums">
+                  {ratingComment.length}/350
+                </div>
+              </div>
+
+              {ratingError && (
+                <div className="px-3 py-2 rounded-xl bg-[#450A0A]/80 border border-[#DC2626]/60 text-xs text-[#FECACA]">
+                  {ratingError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRatingModalOpen(false)}
+                  className="px-3.5 py-2 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#334155] text-xs font-semibold text-[#CBD5E1] cursor-pointer"
+                >
+                  Plus tard
+                </button>
+                <button
+                  type="submit"
+                  disabled={ratingSubmitting}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#D97706] to-[#F59E0B] hover:from-[#F59E0B] hover:to-[#FBBF24] disabled:opacity-50 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Star className="w-3.5 h-3.5 fill-current" />
+                  <span>{ratingSubmitting ? 'Envoi…' : 'Envoyer ma note'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+        {trainerAttendanceModal}
       </div>
     );
   }
@@ -1842,21 +2818,57 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
   const isTeacher = myRole === 'teacher';
   const groupBoardsList = Object.values(room.groupExercises || {});
   const privateBoardsList = Object.values(room.privateExercises || {});
-  const allTeacherQuizzes: ClassroomQuiz[] = [
-    ...(room.quiz ? [room.quiz] : []),
-    ...Object.values(room.groupQuizzes || {}),
-    ...Object.values(room.privateQuizzes || {}),
-  ];
-  const studentVisibleQuizzes: ClassroomQuiz[] = !isTeacher
-    ? [
-        ...(room.privateQuiz ? [room.privateQuiz] : []),
-        ...(room.groupQuiz ? [room.groupQuiz] : []),
-        ...(room.quiz ? [room.quiz] : []),
-      ]
-    : [];
   const studentDisplayExercise = !isTeacher
     ? room.privateExercise || room.groupExercise || room.exercise
     : room.exercise;
+  const boardLatexBlocks: BoardLatexBlock[] = room.boardLatexBlocks ?? [];
+  const upsertBoardLatexBlock = (blockId: string, latex: string) => {
+    if (!isTeacher) return;
+    const normalized = normalizeMathLatex(latex);
+    sendWs({
+      type: 'class:upsert_board_latex',
+      roomCode: room.code,
+      blockId,
+      latex: normalized,
+    });
+  };
+  const deleteBoardLatexBlock = (blockId: string) => {
+    if (!isTeacher) return;
+    sendWs({
+      type: 'class:delete_board_latex',
+      roomCode: room.code,
+      blockId,
+    });
+  };
+  const setBoardLatexDrawings = (blockId: string, drawings: BoardDrawingStroke[]) => {
+    if (!isTeacher) return;
+    sendWs({
+      type: 'class:set_board_drawings',
+      roomCode: room.code,
+      targetKind: 'latex',
+      blockId,
+      drawings,
+    });
+  };
+  const setBoardPageDrawings = (
+    visibility: BoardVisibility,
+    pageIndex: number,
+    drawings: BoardDrawingStroke[],
+    targetGroupId?: string,
+    targetStudentId?: string
+  ) => {
+    if (!isTeacher) return;
+    sendWs({
+      type: 'class:set_board_drawings',
+      roomCode: room.code,
+      targetKind: 'page',
+      visibility,
+      pageIndex,
+      drawings,
+      ...(targetGroupId ? { targetGroupId } : {}),
+      ...(targetStudentId ? { targetStudentId } : {}),
+    });
+  };
   const timerUrgent = room.timer.running && displaySeconds <= 10;
   const timerWarn = room.timer.running && displaySeconds > 10 && displaySeconds <= 30;
   const connectedStudents = students.filter((s) => s.connected);
@@ -1873,16 +2885,41 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
     activePresenceCheck && activePresenceCheck.confirmedIds.includes(participantId)
   );
 
+  const snapshotPages = studentDisplayExercise
+    ? getNormalizedBoardPages(studentDisplayExercise)
+    : [];
+  const snapshotPageIdx = studentDisplayExercise
+    ? Math.max(
+        0,
+        Math.min(
+          snapshotPages.length - 1,
+          typeof studentDisplayExercise.activePageIndex === 'number'
+            ? studentDisplayExercise.activePageIndex
+            : 0
+        )
+      )
+    : 0;
+  const snapshotActivePage = snapshotPages[snapshotPageIdx];
+  const snapshotTeacherDrawings = snapshotActivePage?.drawings ?? [];
+  const snapshotStudentOwnDrawings =
+    !isTeacher && snapshotActivePage
+      ? studentZoomDrawings[`${snapshotActivePage.id}-${snapshotPageIdx}`] ?? []
+      : [];
+  const snapshotCombinedDrawings =
+    snapshotStudentOwnDrawings.length > 0
+      ? [...snapshotTeacherDrawings, ...snapshotStudentOwnDrawings]
+      : snapshotTeacherDrawings;
+
   boardSnapshotRef.current = {
-    roomTitle: room.title || 'Séance SAPIENS',
+    roomTitle: room.title || 'Calcul littéral',
     roomCode: room.code,
     teacherName: room.teacherName,
     timerLabel: formatClock(displaySeconds),
-    exerciseTitle: studentDisplayExercise?.title ?? null,
-    exerciseImageData: studentDisplayExercise?.imageData ?? null,
+    exerciseTitle: snapshotActivePage?.title ?? studentDisplayExercise?.title ?? null,
+    exerciseImageData: snapshotActivePage?.imageData ?? studentDisplayExercise?.imageData ?? null,
+    exerciseDrawings: snapshotCombinedDrawings,
     activeSpeakers: activeAudioSpeakers.map((sp) => sp.name),
-    activeQuizTitle:
-      (isTeacher ? allTeacherQuizzes[0]?.title : studentVisibleQuizzes[0]?.title) ?? null,
+    latexBlocks: room.boardLatexBlocks || [],
   };
 
   return (
@@ -1899,7 +2936,15 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
       <input
         ref={boardGalleryInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,application/pdf,.pdf"
+        multiple
+        className="hidden"
+        onChange={(e) => handleFileInputChange(e, 'board')}
+      />
+      <input
+        ref={boardPdfInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
         className="hidden"
         onChange={(e) => handleFileInputChange(e, 'board')}
       />
@@ -2057,21 +3102,13 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            void handleCopy('link');
                             setClassMenuOpen(false);
+                            setShareModalOpen(true);
                           }}
-                          className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B] cursor-pointer"
+                          className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-semibold text-[#BAE6FD] hover:bg-[#1E293B] cursor-pointer"
                         >
-                          {copiedType === 'link' ? (
-                            <Check className="w-4 h-4 text-[#34D399] shrink-0" />
-                          ) : (
-                            <Link2 className="w-4 h-4 text-[#38BDF8] shrink-0" />
-                          )}
-                          <span>
-                            {copiedType === 'link'
-                              ? 'Lien d’invitation copié !'
-                              : 'Copier le lien d’invitation'}
-                          </span>
+                          <Share2 className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                          <span>Partager le lien direct du cours…</span>
                         </button>
                       )}
 
@@ -2091,23 +3128,39 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
 
                       {supportsRecording && canRecordHere && recordingState === 'idle' && (
                         <>
-                          {supportsVideoCapture && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setClassMenuOpen(false);
-                                void startRecording('video');
-                              }}
-                              className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#F8FAFC] hover:bg-[#1E293B] cursor-pointer"
-                            >
-                              <CircleDot className="w-4 h-4 text-[#EF4444] shrink-0" />
-                              <span>
-                                {supportsDisplayCapture
-                                  ? 'Enregistrer la vidéo (Écran + Voix)'
-                                  : 'Enregistrer la vidéo (Tableau + Voix)'}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClassMenuOpen(false);
+                              if (supportsDisplayCapture) {
+                                void startRecording('video', 'display');
+                              } else {
+                                setRecordingModalOpen(true);
+                              }
+                            }}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left text-xs font-medium text-[#BAE6FD] hover:bg-[#1E293B] cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-2.5">
+                              <Monitor className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                              <span>Enregistrer Tout l&apos;écran</span>
+                            </span>
+                            {!supportsDisplayCapture && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#334155] text-[#94A3B8]">
+                                PC
                               </span>
-                            </button>
-                          )}
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClassMenuOpen(false);
+                              void startRecording('video', 'board');
+                            }}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-medium text-[#F8FAFC] hover:bg-[#1E293B] cursor-pointer"
+                          >
+                            <CircleDot className="w-4 h-4 text-[#EF4444] shrink-0" />
+                            <span>Enregistrer Vidéo (Tableau &amp; LaTeX)</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -2118,6 +3171,17 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                           >
                             <Download className="w-4 h-4 text-[#38BDF8] shrink-0" />
                             <span>Enregistrer l’audio seul</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setClassMenuOpen(false);
+                              setRecordingModalOpen(true);
+                            }}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-bold text-[#FDE68A] hover:bg-[#1E293B] cursor-pointer"
+                          >
+                            <Layers className="w-4 h-4 text-[#FBBF24] shrink-0" />
+                            <span>Tous les modes d’enregistrement…</span>
                           </button>
                         </>
                       )}
@@ -2147,6 +3211,20 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                           >
                             {room.allowStudentRecording === false ? 'Bloqué' : 'Autorisé'}
                           </span>
+                        </button>
+                      )}
+
+                      {isTeacher && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClassMenuOpen(false);
+                            setTrainerAttendanceOpen(true);
+                          }}
+                          className="w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs font-semibold text-[#A7F3D0] hover:bg-[#1E293B] cursor-pointer"
+                        >
+                          <UserCheck className="w-4 h-4 text-[#34D399] shrink-0" />
+                          <span>Suivi &amp; Participants…</span>
                         </button>
                       )}
 
@@ -2306,6 +3384,60 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               <MessageSquare className="w-3.5 h-3.5 text-[#7DD3FC]" />
               <span>Note vocale</span>
             </button>
+
+            {supportsRecording && canRecordHere && recordingState === 'idle' && (
+              <button
+                type="button"
+                onClick={() => setRecordingModalOpen(true)}
+                title="Enregistrer la séance : Tout l'écran, Tableau + LaTeX ou Audio"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#EF4444]/70 bg-[#450A0A]/85 hover:bg-[#7F1D1D] text-xs font-bold text-[#FECACA] cursor-pointer shadow-sm"
+              >
+                <CircleDot className="w-3.5 h-3.5 text-[#EF4444] animate-pulse" />
+                <span>Enregistrer</span>
+              </button>
+            )}
+
+            {isTeacher && (
+              <button
+                type="button"
+                onClick={() => setShareModalOpen(true)}
+                title="Générer et partager le lien d'accès direct au cours"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#38BDF8]/55 bg-[#0C4A6E]/70 hover:bg-[#0284C7] text-xs font-bold text-[#E0F2FE] cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Partager</span>
+              </button>
+            )}
+
+            {isTeacher ? (
+              <button
+                type="button"
+                onClick={handleToggleFreeMic}
+                title={
+                  room.freeMic
+                    ? 'Désactiver le mode Free Micro et revenir au mode classe normal'
+                    : 'Activer Free Micro : tout le monde parle et s’entend librement comme sur un appel groupé WhatsApp'
+                }
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-bold cursor-pointer ${
+                  room.freeMic
+                    ? 'bg-[#059669] border-[#34D399] text-white shadow-sm shadow-[#059669]/30'
+                    : 'bg-[#1E293B] hover:bg-[#293548] border-[#334155] text-[#CBD5E1]'
+                }`}
+              >
+                <Radio className={`w-3.5 h-3.5 ${room.freeMic ? 'animate-pulse' : 'text-[#34D399]'}`} />
+                <span>{room.freeMic ? 'Free Micro ON' : 'Free Micro'}</span>
+              </button>
+            ) : (
+              room.freeMic && (
+                <span
+                  title="Appel groupé actif : tous les participants peuvent activer leur micro et s’entendre"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-[#064E3B]/70 border-[#34D399]/60 text-[#A7F3D0] text-xs font-bold"
+                >
+                  <Radio className="w-3.5 h-3.5 animate-pulse text-[#34D399]" />
+                  <span>Free Micro</span>
+                </span>
+              )
+            )}
 
             {isTeacher && (
               <>
@@ -2468,15 +3600,12 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             {isTeacher && (
               <button
                 type="button"
-                onClick={() => handleCopy('link')}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#293548] border border-[#334155] text-xs font-medium text-[#CBD5E1] cursor-pointer"
+                onClick={() => setShareModalOpen(true)}
+                title="Générer et partager le lien d'accès direct sur les réseaux ou par message"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0C4A6E]/75 hover:bg-[#0284C7] border border-[#38BDF8]/55 text-xs font-bold text-[#E0F2FE] cursor-pointer transition-colors"
               >
-                {copiedType === 'link' ? (
-                  <Check className="w-3.5 h-3.5 text-[#34D399]" />
-                ) : (
-                  <Link2 className="w-3.5 h-3.5 text-[#38BDF8]" />
-                )}
-                <span>{copiedType === 'link' ? 'Lien copié !' : 'Lien'}</span>
+                <Share2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Partager le lien</span>
               </button>
             )}
 
@@ -2616,6 +3745,33 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               <span>Note vocale</span>
             </button>
 
+            {isTeacher ? (
+              <button
+                type="button"
+                onClick={handleToggleFreeMic}
+                title={
+                  room.freeMic
+                    ? 'Désactiver le mode Free Micro'
+                    : 'Activer Free Micro (appel groupé où tout le monde s’entend)'
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold cursor-pointer ${
+                  room.freeMic
+                    ? 'bg-[#059669] border-[#34D399] text-white'
+                    : 'bg-[#1E293B] hover:bg-[#293548] border-[#334155] text-[#CBD5E1]'
+                }`}
+              >
+                <Radio className={`w-3.5 h-3.5 ${room.freeMic ? 'animate-pulse' : 'text-[#34D399]'}`} />
+                <span>{room.freeMic ? 'Free Micro ON' : 'Free Micro'}</span>
+              </button>
+            ) : (
+              room.freeMic && (
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-[#064E3B]/70 border-[#34D399]/60 text-[#A7F3D0] text-xs font-bold">
+                  <Radio className="w-3.5 h-3.5 animate-pulse text-[#34D399]" />
+                  <span>Free Micro</span>
+                </span>
+              )
+            )}
+
             <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0B1120] border border-[#26334D] text-xs text-[#CBD5E1] font-mono tabular-nums">
               <Users className="w-3.5 h-3.5 text-[#38BDF8]" />
               {connectedStudents.length}/{students.length}
@@ -2673,19 +3829,34 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               <div className="flex items-center gap-1">
                 {recordingState === 'idle' ? (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (supportsDisplayCapture) {
+                          void startRecording('video', 'display');
+                        } else {
+                          setRecordingModalOpen(true);
+                        }
+                      }}
+                      title={
+                        supportsDisplayCapture
+                          ? "Enregistrer tout l'écran de l'application en vidéo"
+                          : "Partage d'écran disponible sur ordinateur (cliquer pour détails)"
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#38BDF8]/60 bg-[#0C4A6E]/50 hover:bg-[#0284C7] text-xs font-semibold text-[#BAE6FD] hover:text-white cursor-pointer shadow-sm"
+                    >
+                      <Monitor className="w-3.5 h-3.5 text-[#38BDF8]" />
+                      <span>Tout l&apos;écran</span>
+                    </button>
                     {supportsVideoCapture ? (
                       <button
                         type="button"
-                        onClick={() => void startRecording('video')}
-                        title={
-                          supportsDisplayCapture
-                            ? 'Enregistrer le cours en vidéo (écran/onglet + voix de la classe) sur votre ordinateur'
-                            : 'Enregistrer le cours en vidéo (tableau du cours + voix de la classe)'
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#334155] bg-[#1E293B] hover:bg-[#293548] hover:border-[#F87171] text-xs font-semibold text-[#F8FAFC] cursor-pointer"
+                        onClick={() => void startRecording('video', 'board')}
+                        title="Enregistrer le cours en vidéo (Tableau et formules LaTeX + voix de la classe)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#334155] bg-[#1E293B] hover:bg-[#293548] hover:border-[#EF4444] text-xs font-semibold text-[#F8FAFC] cursor-pointer"
                       >
                         <CircleDot className="w-3.5 h-3.5 text-[#EF4444]" />
-                        <span>Enregistrer vidéo</span>
+                        <span>Vidéo (Tableau + LaTeX)</span>
                       </button>
                     ) : null}
                     <button
@@ -2698,6 +3869,14 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                       <span className="hidden xl:inline">
                         {supportsVideoCapture ? 'Audio' : 'Enreg. audio'}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRecordingModalOpen(true)}
+                      title="Options complètes d'enregistrement..."
+                      className="p-1 rounded-lg border border-[#334155] bg-[#0B1120] hover:bg-[#1E293B] text-[#CBD5E1] text-xs cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-[#FBBF24]" />
                     </button>
                   </>
                 ) : (
@@ -2767,6 +3946,18 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               >
                 <Download className="w-3 h-3" />
                 <span>{room.allowStudentRecording === false ? 'Enreg. prof seul' : 'Enreg. élèves OK'}</span>
+              </button>
+            )}
+
+            {isTeacher && (
+              <button
+                type="button"
+                onClick={() => setTrainerAttendanceOpen(true)}
+                title="Consulter la liste des participants et l'historique des séances"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#10B981]/55 bg-[#064E3B]/50 hover:bg-[#065F46]/75 text-xs font-semibold text-[#A7F3D0] cursor-pointer"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-[#34D399]" />
+                <span>Suivi</span>
               </button>
             )}
 
@@ -3242,6 +4433,12 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
           )}
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {room.freeMic && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#064E3B]/75 border border-[#34D399]/60 text-[11px] font-bold text-[#A7F3D0]">
+                <Radio className="w-3 h-3 animate-pulse text-[#34D399]" />
+                <span>Appel groupé (Free Micro)</span>
+              </span>
+            )}
             {activeAudioSpeakers.map((sp) => {
               const isSelf = sp.id === participantId;
               const isReceiving = isSelf || receivingAudioPeerIds.includes(sp.id);
@@ -3270,21 +4467,46 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                 receivingAudioPeerIds.includes(sp.id)
               ).length;
               return (
-                <button
-                  type="button"
-                  onClick={resetAudioPeers}
-                  title="Relancer la connexion audio si tu n'entends pas un participant"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-[11px] font-medium text-[#CBD5E1] cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3 text-[#38BDF8]" />
-                  <span>
-                    {remoteSpeakers.length > 0
-                      ? `Audio ${receivedRemoteCount}/${remoteSpeakers.length}`
-                      : connectedPeerIds.length > 0
-                        ? `Audio OK (${connectedPeerIds.length})`
-                        : 'Relancer audio'}
-                  </span>
-                </button>
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void resetAudioPeers()}
+                    title="Relancer la connexion audio si tu n'entends pas un participant"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1E293B] hover:bg-[#334155] border border-[#334155] text-[11px] font-medium text-[#CBD5E1] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3 text-[#38BDF8]" />
+                    <span>
+                      {remoteSpeakers.length > 0
+                        ? `Audio ${receivedRemoteCount}/${remoteSpeakers.length}`
+                        : connectedPeerIds.length > 0
+                          ? `Audio OK (${connectedPeerIds.length})`
+                          : 'Relancer audio'}
+                    </span>
+                  </button>
+                  {turnProvider === 'cloudflare' && (
+                    <button
+                      type="button"
+                      onClick={toggleForceTurnRelay}
+                      title="Forcer le passage exclusif par le relais Cloudflare TURN (recommandé sur réseau scolaire/4G bloqué)"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                        forceTurnRelay
+                          ? 'bg-[#065F46]/70 border-[#34D399] text-[#A7F3D0]'
+                          : 'bg-[#0F172A] hover:bg-[#1E293B] border-[#334155] text-[#94A3B8]'
+                      }`}
+                    >
+                      <span>{forceTurnRelay ? 'Relais TURN forcé' : 'TURN prêt'}</span>
+                    </button>
+                  )}
+                  {micActive && (
+                    <span
+                      title="Filtre qualité podcast studio actif : coupe-bruit 85Hz, anti-boue 250Hz, présence 3.2kHz, dé-esseur et compresseur dynamique de broadcast"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0284C7]/25 border border-[#38BDF8]/60 text-[10px] font-bold text-[#7DD3FC]"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#38BDF8] animate-ping shrink-0" />
+                      <span>Filtre Podcast HD</span>
+                    </span>
+                  )}
+                </div>
               );
             })()}
           </div>
@@ -3530,6 +4752,18 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               </span>
             </button>
             <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleToggleFreeMic}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold cursor-pointer ${
+                  room.freeMic
+                    ? 'bg-[#059669] border-[#34D399] text-white'
+                    : 'bg-[#0B1120] hover:bg-[#1E293B] border-[#334155] text-[#A7F3D0]'
+                }`}
+              >
+                <Radio className="w-3 h-3" />
+                <span>{room.freeMic ? 'Free Micro ON' : 'Activer Free Micro'}</span>
+              </button>
               {students.some((s) => s.connected && !s.canSpeak) && (
                 <button
                   type="button"
@@ -3658,11 +4892,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               : 'bg-[#131C31] border-[#26334D] text-[#94A3B8]'
           }`}
         >
-          {isTeacher
-            ? 'Tableaux & QCM'
-            : studentVisibleQuizzes.length > 0
-              ? `QCM (${studentVisibleQuizzes.length}) & Tableau`
-              : 'Tableau & Ma photo'}
+          {isTeacher ? 'Tableaux' : 'Tableau & Ma photo'}
         </button>
         <button
           type="button"
@@ -3675,7 +4905,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
         >
           <span>
             {isTeacher
-              ? `Copies (${room.submissions.length}) · QCM (${allTeacherQuizzes.length})`
+              ? `Copies (${room.submissions.length})`
               : `Messages (${room.messages.length})`}
           </span>
         </button>
@@ -3812,25 +5042,6 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             </div>
           )}
 
-          {/* Student Interactive Clickable Quizzes (QCM, Vrai/Faux, Choix multiples, Compléter par clic) */}
-          {!isTeacher && studentVisibleQuizzes.length > 0 && (
-            <StudentQuizPanel
-              quizzes={studentVisibleQuizzes}
-              myAttempts={room.quizAttempts || []}
-              onSubmitQuiz={(quizId, answers) => {
-                const ok = sendWs({
-                  type: 'class:submit_quiz',
-                  roomCode: room.code,
-                  quizId,
-                  answers,
-                });
-                if (ok) {
-                  showToast('Tes réponses au QCM ont été envoyées !', 'success');
-                }
-              }}
-            />
-          )}
-
           {/* Student Private Personalized Board (if assigned) */}
           {!isTeacher && room.privateExercise && (
             <motion.div
@@ -3843,39 +5054,23 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   <Lock className="w-3.5 h-3.5 text-[#A78BFA]" />
                   Ton tableau privé · Exercice individuel
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setZoomImage({
-                      src: room.privateExercise!.imageData,
-                      caption: room.privateExercise!.title,
-                    })
-                  }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0B1120] border border-[#7C3AED] text-xs text-[#EDE9FE] cursor-pointer"
-                >
-                  <ZoomIn className="w-3.5 h-3.5" />
-                  Agrandir
-                </button>
               </div>
-              <div className="text-xs sm:text-sm font-bold text-white">
-                {room.privateExercise.title}
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setZoomImage({
-                    src: room.privateExercise!.imageData,
-                    caption: room.privateExercise!.title,
-                  })
-                }
-                className="w-full rounded-xl overflow-hidden bg-[#0B1120] border border-[#7C3AED]/60 cursor-zoom-in flex items-center justify-center max-h-64"
-              >
-                <img
-                  src={room.privateExercise.imageData}
-                  alt={room.privateExercise.title}
-                  className="max-h-64 w-full object-contain"
-                />
-              </button>
+              <BoardMultiPageViewer
+                exercise={room.privateExercise}
+                isTeacher={false}
+                maxImageHeightClass="max-h-64"
+                accentTextClass="text-white"
+                imageBorderClass="border-[#7C3AED]/60 hover:border-[#A78BFA]"
+                canAnnotateFullscreen={true}
+                studentDrawingsByPage={studentZoomDrawings}
+                submittingAnnotatedPage={submittingZoomAnnotation}
+                onStudentSubmitAnnotatedPage={(pg, _pgIdx, mergedDrawings) => {
+                  const teacherIds = new Set((pg.drawings ?? []).map((d) => d.id));
+                  const ownCount = mergedDrawings.filter((d) => !teacherIds.has(d.id)).length;
+                  void submitCompositeAnnotatedBoard(pg.imageData, mergedDrawings, ownCount);
+                }}
+                onZoomPage={openZoomForPages}
+              />
             </motion.div>
           )}
 
@@ -3896,40 +5091,24 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                     {myGroup.levelLabel ? ` · ${myGroup.levelLabel}` : ''}
                   </span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setZoomImage({
-                      src: room.groupExercise!.imageData,
-                      caption: `${myGroup.name} · ${room.groupExercise!.title}`,
-                    })
-                  }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0B1120] border border-[#334155] text-xs text-[#F8FAFC] cursor-pointer"
-                >
-                  <ZoomIn className="w-3.5 h-3.5" />
-                  Agrandir
-                </button>
               </div>
-
-              <div className="text-xs sm:text-sm font-bold text-white">
-                {room.groupExercise.title}
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setZoomImage({
-                    src: room.groupExercise!.imageData,
-                    caption: `${myGroup.name} · ${room.groupExercise!.title}`,
-                  })
-                }
-                className="w-full rounded-xl overflow-hidden bg-[#0B1120] border border-[#334155] cursor-zoom-in flex items-center justify-center max-h-64"
-              >
-                <img
-                  src={room.groupExercise.imageData}
-                  alt={room.groupExercise.title}
-                  className="max-h-64 w-full object-contain"
-                />
-              </button>
+              <BoardMultiPageViewer
+                exercise={room.groupExercise}
+                isTeacher={false}
+                maxImageHeightClass="max-h-64"
+                accentTextClass="text-white"
+                imageBorderClass="border-[#334155] hover:border-[#38BDF8]/70"
+                captionPrefix={myGroup.name}
+                canAnnotateFullscreen={true}
+                studentDrawingsByPage={studentZoomDrawings}
+                submittingAnnotatedPage={submittingZoomAnnotation}
+                onStudentSubmitAnnotatedPage={(pg, _pgIdx, mergedDrawings) => {
+                  const teacherIds = new Set((pg.drawings ?? []).map((d) => d.id));
+                  const ownCount = mergedDrawings.filter((d) => !teacherIds.has(d.id)).length;
+                  void submitCompositeAnnotatedBoard(pg.imageData, mergedDrawings, ownCount);
+                }}
+                onZoomPage={openZoomForPages}
+              />
             </motion.div>
           )}
 
@@ -3952,6 +5131,10 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
           <div
             onTouchStart={(e) => {
               if (teacherBoardView !== 'board') return;
+              if ((e.target as HTMLElement | null)?.closest('textarea, input, button, [data-no-board-swipe]')) {
+                boardSwipeRef.current = null;
+                return;
+              }
               const t = e.touches[0];
               if (t) boardSwipeRef.current = { x: t.clientX, y: t.clientY };
             }}
@@ -3969,6 +5152,10 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
             }}
             onMouseDown={(e) => {
               if (teacherBoardView !== 'board' || e.button !== 0) return;
+              if ((e.target as HTMLElement | null)?.closest('textarea, input, button, [data-no-board-swipe]')) {
+                boardSwipeRef.current = null;
+                return;
+              }
               boardSwipeRef.current = { x: e.clientX, y: e.clientY };
             }}
             onMouseUp={(e) => {
@@ -3995,7 +5182,9 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   roomCode={room.code}
                   role={isTeacher ? 'teacher' : 'student'}
                   participantId={participantId}
-                  canPublishToClass={isTeacher || Boolean(studentDisplayExercise)}
+                  canPublishToClass={
+                    isTeacher || Boolean(studentDisplayExercise) || boardLatexBlocks.length > 0
+                  }
                   onPublishToBoard={(imgData, defTitle) => {
                     if (isTeacher) {
                       publishBoardImage(imgData, defTitle);
@@ -4011,10 +5200,60 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <h2 className="text-sm sm:text-base font-display font-bold text-[#F8FAFC] truncate">
-                      Tableau de la classe · Exercice
+                      {room.title || 'Tableau de la classe'}
                     </h2>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {isTeacher && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowHandwritingLatex(true)}
+                          title="Passer tout l’écran en mode écriture manuscrite et retranscrire directement en LaTeX au tableau"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] border border-[#38BDF8]/60 text-xs font-bold text-white transition-colors cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Écriture → LaTeX</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVideoPickerModalOpen(true)}
+                          title="Charger une vidéo (MP4, WebM, YouTube ou lien web) synchronisée au tableau"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1E293B] hover:bg-[#293548] border border-[#38BDF8]/40 text-xs font-bold text-[#BAE6FD] transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Film className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          <span className="hidden sm:inline">Vidéo</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cameraStarting}
+                          onClick={() => void handleToggleLiveCamera()}
+                          title={
+                            room.boardVideo?.kind === 'camera'
+                              ? 'Fermer votre caméra en direct'
+                              : 'Ouvrir votre caméra en direct pour toute la classe'
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                            room.boardVideo?.kind === 'camera'
+                              ? 'bg-[#DC2626] hover:bg-[#B91C1C] border-[#F87171] text-white'
+                              : 'bg-[#1E293B] hover:bg-[#293548] border-[#334155] text-[#E2E8F0]'
+                          }`}
+                        >
+                          {room.boardVideo?.kind === 'camera' ? (
+                            <VideoOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Video className="w-3.5 h-3.5 text-[#34D399]" />
+                          )}
+                          <span className="hidden sm:inline">
+                            {cameraStarting
+                              ? 'Caméra…'
+                              : room.boardVideo?.kind === 'camera'
+                                ? 'Fermer caméra'
+                                : 'Caméra direct'}
+                          </span>
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => setTeacherBoardView('draft')}
@@ -4045,47 +5284,91 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   </div>
                 </div>
 
-                {room.exercise ? (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-xs text-[#38BDF8] font-semibold">
-                      <span className="truncate">{room.exercise.title}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setZoomImage({
-                            src: room.exercise!.imageData,
-                            caption: room.exercise!.title,
-                          })
-                        }
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0B1120] border border-[#334155] hover:border-[#38BDF8] text-[#CBD5E1] cursor-pointer shrink-0"
-                      >
-                        <ZoomIn className="w-3.5 h-3.5" />
-                        Agrandir
-                      </button>
-                    </div>
+                {room.boardVideo && (
+                  <BoardVideoStage
+                    boardVideo={room.boardVideo}
+                    isTeacher={isTeacher}
+                    participantId={participantId}
+                    teacherName={room.teacherName}
+                    localCameraStream={localCameraStream}
+                    remoteCameraStream={remoteCameraStream}
+                    fallbackCameraFrame={fallbackCameraFrame}
+                    localCameraMirrored={localCameraMirrored}
+                    hasMultipleCameras={hasMultipleCameras}
+                    onTeacherControlVideo={(patch) =>
+                      sendWs({
+                        type: 'class:control_board_video',
+                        roomCode: room.code,
+                        ...patch,
+                      })
+                    }
+                    onTeacherClearVideo={() => {
+                      sendWs({ type: 'class:clear_board_video', roomCode: room.code });
+                      stopCamera();
+                    }}
+                    onTeacherSwitchCamera={() => void switchCamera()}
+                    onTeacherToggleMirror={toggleMirrored}
+                    onTeacherCaptureFrameToBoard={(imgData, defTitle) => {
+                      publishBoardImage(imgData, defTitle, Boolean(room.exercise));
+                      showToast('Image capturée et ajoutée au tableau !', 'success');
+                    }}
+                    onNotify={showToast}
+                  />
+                )}
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setZoomImage({
-                          src: room.exercise!.imageData,
-                          caption: room.exercise!.title,
-                        })
-                      }
-                      className="w-full rounded-xl overflow-hidden bg-[#0B1120] border border-[#26334D] hover:border-[#38BDF8]/70 transition-colors cursor-zoom-in flex items-center justify-center max-h-72 sm:max-h-80"
-                    >
-                      <img
-                        src={room.exercise.imageData}
-                        alt={room.exercise.title}
-                        className="max-h-72 sm:max-h-80 w-full object-contain"
-                      />
-                    </button>
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-dashed border-[#334155] bg-[#0B1120]/60 p-5 sm:p-6 text-center text-xs sm:text-sm text-[#94A3B8] space-y-1">
+                {room.exercise ? (
+                  <BoardMultiPageViewer
+                    exercise={room.exercise}
+                    isTeacher={isTeacher}
+                    onTeacherSelectPage={(pageIndex) =>
+                      sendWs({
+                        type: 'class:set_board_page',
+                        roomCode: room.code,
+                        visibility: 'public',
+                        pageIndex,
+                      })
+                    }
+                    onTeacherRemovePage={(pageIndex) =>
+                      sendWs({
+                        type: 'class:remove_board_page',
+                        roomCode: room.code,
+                        visibility: 'public',
+                        pageIndex,
+                      })
+                    }
+                    onTeacherAddPage={() => {
+                      setBoardTargetVisibility('public');
+                      setBoardAppendMode(true);
+                      boardAppendOverrideRef.current = true;
+                      boardGalleryInputRef.current?.click();
+                    }}
+                    canAnnotateFullscreen={true}
+                    studentDrawingsByPage={!isTeacher ? studentZoomDrawings : undefined}
+                    submittingAnnotatedPage={submittingZoomAnnotation}
+                    onStudentSubmitAnnotatedPage={
+                      !isTeacher
+                        ? (pg, _pgIdx, mergedDrawings) => {
+                            const teacherIds = new Set((pg.drawings ?? []).map((d) => d.id));
+                            const ownCount = mergedDrawings.filter((d) => !teacherIds.has(d.id)).length;
+                            void submitCompositeAnnotatedBoard(pg.imageData, mergedDrawings, ownCount);
+                          }
+                        : undefined
+                    }
+                    onZoomPage={(pages, pageIndex, prefix, startInDrawMode) =>
+                      openZoomForPages(
+                        pages,
+                        pageIndex,
+                        prefix,
+                        Boolean(startInDrawMode),
+                        { visibility: 'public' }
+                      )
+                    }
+                  />
+                ) : boardLatexBlocks.length === 0 && !room.boardVideo ? (
+                  <div className="rounded-xl border border-dashed border-[#334155] bg-[#0B1120]/60 p-5 sm:p-6 text-center text-xs sm:text-sm text-[#94A3B8] space-y-1 flex flex-col justify-center">
                     <p>
                       {isTeacher
-                        ? 'Aucun exercice affiché au tableau public. Choisis un cliché, rogne/annote si besoin et publie !'
+                        ? 'Aucun exercice affiché au tableau public. Choisis un cliché, écris en mode Écriture → LaTeX ou publie un exercice !'
                         : room.privateExercise
                           ? 'Le tableau public est vide, consulte ton tableau privé ci-dessus.'
                           : `En attente de l’exercice au tableau de ${room.teacherName}…`}
@@ -4093,6 +5376,239 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                     <p className="text-[11px] text-[#FDE68A]/80">
                       Astuce : glisse ce tableau vers la gauche pour écrire sur ton brouillon privé.
                     </p>
+                  </div>
+                ) : null}
+
+                {boardLatexBlocks.length > 0 && (
+                  <div
+                    data-no-board-swipe="true"
+                    onClick={() => setLatexFullscreenOpen(true)}
+                    title="Toucher ou cliquer pour basculer le tableau mathématiques en plein écran"
+                    className="rounded-xl bg-[#0B1120] border border-[#26334D] hover:border-[#38BDF8]/60 p-3 sm:p-4 space-y-2.5 cursor-pointer transition-all shadow-sm group"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#38BDF8]">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Tableau LaTeX en direct</span>
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0369A1]/30 border border-[#38BDF8]/30 text-[#7DD3FC] font-semibold hidden xs:inline">
+                          Toucher pour plein écran
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setLatexFullscreenOpen(true);
+                          }}
+                          title="Basculer le tableau LaTeX en plein écran"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0284C7]/20 hover:bg-[#0284C7]/40 border border-[#38BDF8]/50 text-[11px] font-bold text-[#BAE6FD] cursor-pointer"
+                        >
+                          <Maximize2 className="w-3 h-3 text-[#38BDF8]" />
+                          <span>Plein écran</span>
+                        </button>
+                        {isTeacher && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowHandwritingLatex(true)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0284C7]/20 hover:bg-[#0284C7]/35 border border-[#38BDF8]/40 text-[11px] font-bold text-[#BAE6FD] cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Écrire</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => deleteBoardLatexBlock('ALL')}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1E293B] hover:bg-[#7F1D1D]/60 border border-[#334155] text-[11px] font-medium text-[#FCA5A5] cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Tout effacer</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {boardLatexBlocks.map((block, idx) => {
+                        const isEditingThis = isTeacher && editingLatexBlockId === block.id;
+                        const blockDrawings = block.drawings ?? [];
+                        const studentBlockDrawings = !isTeacher
+                          ? (studentZoomDrawings[`${block.id}-0`] ?? [])
+                          : [];
+                        const mergedBlockDrawings =
+                          studentBlockDrawings.length > 0
+                            ? [...blockDrawings, ...studentBlockDrawings]
+                            : blockDrawings;
+                        return (
+                          <div
+                            key={block.id}
+                            className="rounded-xl bg-[#111A2E] border border-[#26334D] px-3 py-2.5 space-y-2"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                                Bloc {idx + 1}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                {isTeacher && !isEditingThis && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setHandwritingLaunchTarget({ block, tool: 'draw' });
+                                      setShowHandwritingLatex(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#059669]/25 hover:bg-[#059669]/40 border border-[#34D399]/40 text-[11px] font-bold text-[#A7F3D0] cursor-pointer"
+                                    title="Ouvrir en plein écran pour dessiner des flèches ou annotations à main levée"
+                                  >
+                                    <PenTool className="w-3 h-3" />
+                                    <span>
+                                      Annoter{blockDrawings.length > 0 ? ` (${blockDrawings.length})` : ''}
+                                    </span>
+                                  </button>
+                                )}
+                                {!isTeacher && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const imgData = renderLatexBlockToImageDataUrl(block);
+                                        if (!imgData) return;
+                                        openZoomForPages(
+                                          [
+                                            {
+                                              id: block.id,
+                                              title: `Expression · Bloc ${idx + 1}`,
+                                              imageData: imgData,
+                                              drawings: blockDrawings,
+                                              postedAt: block.updatedAt,
+                                            },
+                                          ],
+                                          0,
+                                          'Tableau',
+                                          true
+                                        );
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#059669]/25 hover:bg-[#059669]/40 border border-[#34D399]/40 text-[11px] font-bold text-[#A7F3D0] cursor-pointer"
+                                      title="Entourer ou souligner cette expression puis l’envoyer au professeur"
+                                    >
+                                      <PenTool className="w-3 h-3" />
+                                      <span>
+                                        Annoter
+                                        {mergedBlockDrawings.length > 0
+                                          ? ` (${mergedBlockDrawings.length})`
+                                          : ''}
+                                      </span>
+                                    </button>
+                                    {studentBlockDrawings.length > 0 && (
+                                      <button
+                                        type="button"
+                                        disabled={submittingZoomAnnotation}
+                                        onClick={() => {
+                                          const imgData = renderLatexBlockToImageDataUrl(block);
+                                          if (!imgData) return;
+                                          void submitCompositeAnnotatedBoard(
+                                            imgData,
+                                            mergedBlockDrawings,
+                                            studentBlockDrawings.length
+                                          );
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-[11px] font-bold text-white cursor-pointer"
+                                        title="Envoyer cette expression annotée au professeur"
+                                      >
+                                        <Send className="w-3 h-3" />
+                                        <span>Envoyer ({studentBlockDrawings.length})</span>
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(block.latex);
+                                    setCopiedLatexId(block.id);
+                                    window.setTimeout(() => {
+                                      setCopiedLatexId((prev) => (prev === block.id ? null : prev));
+                                    }, 1600);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#1E293B] hover:bg-[#293548] text-[11px] text-[#CBD5E1] cursor-pointer"
+                                  title="Copier le code LaTeX"
+                                >
+                                  {copiedLatexId === block.id ? (
+                                    <Check className="w-3 h-3 text-[#34D399]" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  <span>{copiedLatexId === block.id ? 'Copié' : 'LaTeX'}</span>
+                                </button>
+                                {isTeacher && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isEditingThis) {
+                                          setEditingLatexBlockId(null);
+                                        } else {
+                                          setEditingLatexBlockId(block.id);
+                                          setEditingLatexDraft(block.latex);
+                                        }
+                                      }}
+                                      className="p-1 rounded-md bg-[#1E293B] hover:bg-[#293548] text-[#94A3B8] hover:text-white cursor-pointer"
+                                      title="Modifier le code LaTeX"
+                                    >
+                                      <Pencil className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => deleteBoardLatexBlock(block.id)}
+                                      className="p-1 rounded-md bg-[#1E293B] hover:bg-[#7F1D1D]/70 text-[#94A3B8] hover:text-[#FCA5A5] cursor-pointer"
+                                      title="Supprimer ce bloc"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditingThis ? (
+                              <div className="flex flex-col sm:flex-row gap-2" onClick={(e) => e.stopPropagation()}>
+                                <textarea
+                                  value={editingLatexDraft}
+                                  onChange={(e) => setEditingLatexDraft(e.target.value)}
+                                  rows={2}
+                                  className="flex-1 rounded-lg bg-[#0B1120] border border-[#334155] px-2.5 py-1.5 text-xs font-mono text-[#E2E8F0] focus:outline-none focus:border-[#38BDF8]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    upsertBoardLatexBlock(block.id, editingLatexDraft);
+                                    setEditingLatexBlockId(null);
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-[#059669] hover:bg-[#047857] text-xs font-bold text-white cursor-pointer shrink-0"
+                                >
+                                  Enregistrer
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex justify-center overflow-x-auto">
+                                <BoardDrawingOverlay
+                                  drawings={blockDrawings}
+                                  interactive={false}
+                                  className={`inline-block shrink-0 text-lg sm:text-xl md:text-2xl ${
+                                    blockDrawings.length > 0 ? 'px-[1.8em] py-[2.6em]' : 'py-1.5'
+                                  }`}
+                                >
+                                  <LatexMathRenderer latex={block.latex} />
+                                </BoardDrawingOverlay>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </>
@@ -4198,12 +5714,55 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                   )}
                 </div>
 
+                {(() => {
+                  const targetExistingEx =
+                    boardTargetVisibility === 'group'
+                      ? boardTargetGroupId
+                        ? room.groupExercises?.[boardTargetGroupId] ?? null
+                        : null
+                      : boardTargetVisibility === 'private'
+                        ? boardTargetStudentId
+                          ? room.privateExercises?.[boardTargetStudentId] ?? null
+                          : null
+                        : room.exercise;
+                  if (!targetExistingEx) return null;
+                  const targetPageCount = getNormalizedBoardPages(targetExistingEx).length;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[#94A3B8] font-medium mr-1">Publication :</span>
+                      <button
+                        type="button"
+                        onClick={() => setBoardAppendMode(true)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold cursor-pointer ${
+                          boardAppendMode
+                            ? 'bg-[#0C4A6E] border-[#38BDF8] text-[#E0F2FE]'
+                            : 'bg-[#0B1120] border-[#334155] text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Ajouter en page {targetPageCount + 1}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBoardAppendMode(false)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-bold cursor-pointer ${
+                          !boardAppendMode
+                            ? 'bg-[#1E293B] border-[#64748B] text-white'
+                            : 'bg-[#0B1120] border-[#334155] text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        <span>Remplacer le tableau</span>
+                      </button>
+                    </div>
+                  );
+                })()}
+
                 <input
                   type="text"
                   maxLength={120}
                   value={exerciseTitleInput}
                   onChange={(e) => setExerciseTitleInput(e.target.value)}
-                  placeholder="Consigne courte (ex. : Développe et réduis sur ta feuille)"
+                  placeholder="Consigne ou titre de la page (ex. : Énoncé p.1, Suite de l’exercice)"
                   className="w-full px-3 py-2 rounded-xl bg-[#0B1120] border border-[#334155] focus:border-[#38BDF8] outline-none text-xs sm:text-sm text-[#F8FAFC] placeholder:text-[#64748B]"
                 />
                 <div className="flex flex-wrap gap-2">
@@ -4229,21 +5788,73 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                     type="button"
                     disabled={compressingBoard}
                     onClick={() => boardGalleryInputRef.current?.click()}
-                    className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#1E293B] hover:bg-[#293548] border border-[#334155] text-[#E2E8F0] text-xs font-semibold cursor-pointer"
+                    title="Sélectionner une image (rognable) ou plusieurs images à ajouter d’un coup en pages"
+                    className="flex-1 min-w-[140px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#1E293B] hover:bg-[#293548] border border-[#334155] text-[#E2E8F0] text-xs font-semibold cursor-pointer"
                   >
                     <ImagePlus className="w-4 h-4 text-[#34D399]" />
-                    <span>Importer + Rogner</span>
+                    <span>Images (1 ou +)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={compressingBoard}
+                    onClick={() => boardPdfInputRef.current?.click()}
+                    title="Charger un PDF et choisir exactement les pages à afficher au tableau"
+                    className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#1E293B] hover:bg-[#293548] border border-[#38BDF8]/40 text-[#BAE6FD] text-xs font-semibold cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4 text-[#38BDF8]" />
+                    <span>Importer PDF</span>
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setQuizModalOpen(true)}
-                  className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#7C3AED] hover:from-[#0EA5E9] hover:to-[#8B5CF6] text-white text-xs sm:text-sm font-bold shadow-md cursor-pointer"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  <span>Importer un QCM externe ou générer (IA)</span>
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisualExprModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-gradient-to-r from-[#D97706] to-[#0284C7] hover:from-[#F59E0B] hover:to-[#0EA5E9] text-white text-xs font-bold shadow-md cursor-pointer"
+                  >
+                    <Home className="w-4 h-4 shrink-0" />
+                    <span>Expression visuelle (Maisons &amp; Objets)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGeometryModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-gradient-to-r from-[#0F766E] to-[#0284C7] hover:from-[#0D9488] hover:to-[#0EA5E9] text-white text-xs font-bold shadow-md cursor-pointer"
+                  >
+                    <Shapes className="w-4 h-4 shrink-0" />
+                    <span>Figure géométrique (Triangles, Cercles…)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVideoPickerModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-[#0B1120] hover:bg-[#1E293B] border border-[#38BDF8]/50 text-[#E0F2FE] text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    <Film className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                    <span>Charger une vidéo (MP4 / YouTube)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cameraStarting}
+                    onClick={() => void handleToggleLiveCamera()}
+                    className={`inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl border text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                      room.boardVideo?.kind === 'camera'
+                        ? 'bg-[#DC2626] hover:bg-[#B91C1C] border-[#F87171] text-white'
+                        : 'bg-[#0B1120] hover:bg-[#1E293B] border-[#34D399]/50 text-[#D1FAE5]'
+                    }`}
+                  >
+                    {room.boardVideo?.kind === 'camera' ? (
+                      <VideoOff className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <Video className="w-4 h-4 text-[#34D399] shrink-0" />
+                    )}
+                    <span>
+                      {cameraStarting
+                        ? 'Ouverture caméra…'
+                        : room.boardVideo?.kind === 'camera'
+                          ? 'Fermer ma caméra en direct'
+                          : 'Ouvrir ma caméra en direct'}
+                    </span>
+                  </button>
+                </div>
 
                 {/* Active Sub-group Boards Summary */}
                 {groupBoardsList.length > 0 && (
@@ -4255,6 +5866,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                       {groupBoardsList.map((gb) => {
                         const grp = gb.targetGroupId ? groupById.get(gb.targetGroupId) : undefined;
                         const style = grp ? GROUP_COLOR_STYLES[grp.color] : GROUP_COLOR_STYLES.emerald;
+                        const gbPages = getNormalizedBoardPages(gb);
                         return (
                           <div
                             key={gb.id}
@@ -4263,14 +5875,16 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                setZoomImage({
-                                  src: gb.imageData,
-                                  caption: `${gb.targetGroupName || 'Sous-groupe'} · ${gb.title}`,
-                                })
+                                openZoomForPages(
+                                  gbPages,
+                                  gb.activePageIndex ?? 0,
+                                  gb.targetGroupName || 'Sous-groupe'
+                                )
                               }
                               className="font-semibold hover:underline cursor-pointer"
                             >
                               {gb.targetGroupName} · {gb.title}
+                              {gbPages.length > 1 ? ` (${gbPages.length} p.)` : ''}
                             </button>
                             <button
                               type="button"
@@ -4301,40 +5915,45 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                       Tableaux privés actifs ({privateBoardsList.length}) :
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {privateBoardsList.map((pb) => (
-                        <div
-                          key={pb.id}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#2E1065]/55 border border-[#8B5CF6]/50 text-xs text-[#EDE9FE]"
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setZoomImage({
-                                src: pb.imageData,
-                                caption: `Tableau privé de ${pb.targetStudentName} : ${pb.title}`,
-                              })
-                            }
-                            className="font-semibold hover:underline cursor-pointer"
+                      {privateBoardsList.map((pb) => {
+                        const pbPages = getNormalizedBoardPages(pb);
+                        return (
+                          <div
+                            key={pb.id}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#2E1065]/55 border border-[#8B5CF6]/50 text-xs text-[#EDE9FE]"
                           >
-                            {pb.targetStudentName} · {pb.title}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              sendWs({
-                                type: 'class:clear_exercise',
-                                roomCode: room.code,
-                                visibility: 'private',
-                                targetStudentId: pb.targetStudentId,
-                              })
-                            }
-                            title="Effacer ce tableau privé"
-                            className="text-[#FCA5A5] hover:text-white cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openZoomForPages(
+                                  pbPages,
+                                  pb.activePageIndex ?? 0,
+                                  `Tableau privé de ${pb.targetStudentName}`
+                                )
+                              }
+                              className="font-semibold hover:underline cursor-pointer"
+                            >
+                              {pb.targetStudentName} · {pb.title}
+                              {pbPages.length > 1 ? ` (${pbPages.length} p.)` : ''}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendWs({
+                                  type: 'class:clear_exercise',
+                                  roomCode: room.code,
+                                  visibility: 'private',
+                                  targetStudentId: pb.targetStudentId,
+                                })
+                              }
+                              title="Effacer ce tableau privé"
+                              className="text-[#FCA5A5] hover:text-white cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -4394,7 +6013,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={!studentDisplayExercise || compressingAnswer}
+                  disabled={(!studentDisplayExercise && boardLatexBlocks.length === 0) || compressingAnswer}
                   onClick={() => answerCameraInputRef.current?.click()}
                   className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#059669] hover:bg-[#10B981] disabled:opacity-45 text-white text-xs font-bold cursor-pointer"
                 >
@@ -4403,7 +6022,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!studentDisplayExercise || compressingAnswer}
+                  disabled={(!studentDisplayExercise && boardLatexBlocks.length === 0) || compressingAnswer}
                   onClick={() => setCameraModalTarget('answer')}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#1E293B] hover:bg-[#293548] disabled:opacity-45 border border-[#334155] text-[#E2E8F0] text-xs font-semibold cursor-pointer"
                 >
@@ -4412,7 +6031,7 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!studentDisplayExercise || compressingAnswer}
+                  disabled={(!studentDisplayExercise && boardLatexBlocks.length === 0) || compressingAnswer}
                   onClick={() => answerGalleryInputRef.current?.click()}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-[#1E293B] hover:bg-[#293548] disabled:opacity-45 border border-[#334155] text-[#E2E8F0] text-xs font-semibold cursor-pointer"
                 >
@@ -4508,18 +6127,6 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                     }`}
                   >
                     Copies ({room.submissions.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTeacherTab('quiz')}
-                    className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      teacherTab === 'quiz'
-                        ? 'bg-gradient-to-r from-[#0284C7] to-[#7C3AED] text-white'
-                        : 'bg-[#1E293B] text-[#94A3B8] hover:text-[#F8FAFC]'
-                    }`}
-                  >
-                    <FileCheck2 className="w-3.5 h-3.5" />
-                    <span>QCM ({allTeacherQuizzes.length})</span>
                   </button>
                   <button
                     type="button"
@@ -4843,30 +6450,6 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                     </>
                   )}
                 </div>
-              ) : teacherTab === 'quiz' ? (
-                <TeacherQuizMonitor
-                  quizzes={allTeacherQuizzes}
-                  attempts={room.quizAttempts || []}
-                  students={students}
-                  onOpenGenerator={() => setQuizModalOpen(true)}
-                  onRevealToggle={(quizId, status) =>
-                    sendWs({
-                      type: 'class:reveal_quiz',
-                      roomCode: room.code,
-                      quizId,
-                      status,
-                    })
-                  }
-                  onClearQuiz={(qz) =>
-                    sendWs({
-                      type: 'class:clear_quiz',
-                      roomCode: room.code,
-                      visibility: qz.visibility,
-                      targetGroupId: qz.targetGroupId,
-                      targetStudentId: qz.targetStudentId,
-                    })
-                  }
-                />
               ) : teacherTab === 'groups' ? (
                 /* Teacher Sub-groups by Level & Student Assignment */
                 <div className="flex-1 min-h-0 flex flex-col overflow-y-auto p-3 sm:p-4 gap-4">
@@ -5166,13 +6749,31 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div>
                           <span className="font-semibold text-[#CBD5E1]">
-                            Parole 1-à-1 : Prof ↔ Élève ({students.length})
+                            {room.freeMic
+                              ? `Appel groupé · Free Micro actif (${students.length})`
+                              : `Parole 1-à-1 : Prof ↔ Élève (${students.length})`}
                           </span>
                           <p className="text-[11px] text-[#94A3B8]">
-                            Autoriser un élève coupe automatiquement le précédent.
+                            {room.freeMic
+                              ? connectedStudents.length > 10
+                                ? 'Tout le monde s’entend en direct (recommandé jusqu’à 10 personnes pour la fluidité).'
+                                : 'Tout le monde s’entend et peut parler librement comme sur un appel groupé.'
+                              : 'Autoriser un élève coupe automatiquement le précédent.'}
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleToggleFreeMic}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold cursor-pointer ${
+                              room.freeMic
+                                ? 'bg-[#059669] border-[#34D399] text-white'
+                                : 'bg-[#0B1120] hover:bg-[#1E293B] border-[#334155] text-[#A7F3D0]'
+                            }`}
+                          >
+                            <Radio className="w-3 h-3" />
+                            <span>{room.freeMic ? 'Free Micro ON' : 'Free Micro'}</span>
+                          </button>
                           {students.some((s) => s.canSpeak) && (
                             <button
                               type="button"
@@ -5609,7 +7210,10 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
               : 'Envoyer ma copie'
         }
         initialTool={editorState?.mode === 'annotate' ? 'underline' : 'crop'}
-        onClose={() => setEditorState(null)}
+        onClose={() => {
+          boardAppendOverrideRef.current = null;
+          setEditorState(null);
+        }}
         onConfirm={(editedUrl) => {
           if (!editorState) return;
           if (editorState.mode === 'board') {
@@ -5630,62 +7234,753 @@ export const ClassroomArena: React.FC<ClassroomArenaProps> = ({
         }}
       />
 
-      {/* Zoom Lightbox Modal */}
-      {zoomImage && (
+      {/* Zoom Lightbox Modal (with multi-page navigation & full-screen drawing annotations) */}
+      {zoomImage && (() => {
+        const zIdx = zoomImage.index ?? 0;
+        const currentStaticPg = zoomImage.pages?.[zIdx];
+        const liveTargetEx =
+          zoomImage.editContext?.visibility === 'group' && zoomImage.editContext.targetGroupId
+            ? room.groupExercises?.[zoomImage.editContext.targetGroupId]
+            : zoomImage.editContext?.visibility === 'private' && zoomImage.editContext.targetStudentId
+              ? room.privateExercises?.[zoomImage.editContext.targetStudentId]
+              : currentStaticPg
+                ? [
+                    room.exercise,
+                    room.privateExercise,
+                    room.groupExercise,
+                    ...Object.values(room.groupExercises || {}),
+                    ...Object.values(room.privateExercises || {}),
+                  ].find((ex) =>
+                    ex ? getNormalizedBoardPages(ex).some((p) => p.id === currentStaticPg.id) : false
+                  )
+                : null;
+        const livePages = liveTargetEx
+          ? getNormalizedBoardPages(liveTargetEx)
+          : zoomImage.pages;
+        const livePage = livePages?.[zIdx] ?? currentStaticPg;
+        const studentZoomKey = livePage?.id ? `${livePage.id}-${zIdx}` : `${zoomImage.caption}-${zIdx}`;
+        const teacherPageDrawings = livePage?.drawings ?? [];
+        const studentOwnDrawings = studentZoomDrawings[studentZoomKey] ?? [];
+        const liveDrawings = isTeacher
+          ? teacherPageDrawings
+          : [...teacherPageDrawings, ...studentOwnDrawings];
+        const activeStrokeCount = isTeacher
+          ? teacherPageDrawings.length
+          : studentOwnDrawings.length;
+        const canDrawInLightbox = Boolean(zoomImage.pages);
+        const isDrawingActive = canDrawInLightbox && Boolean(zoomImage.drawMode);
+
+        const handleSubmitStudentAnnotatedPage = async () => {
+          if (submittingZoomAnnotation) return;
+          const baseSrc = livePage?.imageData || zoomImage.src;
+          const flushed = lightboxDrawingRef.current?.flushPendingStrokes();
+          const drawingsToUse = flushed && flushed.length > 0 ? flushed : liveDrawings;
+          const teacherStrokeIdSet = new Set(teacherPageDrawings.map((d) => d.id));
+          const studentStrokeCount = drawingsToUse.filter(
+            (d) => !teacherStrokeIdSet.has(d.id)
+          ).length;
+          const sent = await submitCompositeAnnotatedBoard(
+            baseSrc,
+            drawingsToUse,
+            studentStrokeCount
+          );
+          if (sent) {
+            setZoomImage(null);
+          }
+        };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={zoomImage.caption}
+            onClick={() => {
+              if (!isDrawingActive) setZoomImage(null);
+            }}
+            className="fixed inset-0 z-50 bg-black/92 backdrop-blur-sm flex flex-col items-center justify-center p-3 sm:p-5"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 mb-2 text-white"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {livePages && livePages.length > 1 && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#0284C7]/30 border border-[#38BDF8]/50 text-xs font-bold text-[#BAE6FD] shrink-0 tabular-nums">
+                    Page {zIdx + 1}/{livePages.length}
+                  </span>
+                )}
+                <span className="text-sm font-semibold truncate">{zoomImage.caption}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {canDrawInLightbox && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setZoomImage((prev) =>
+                        prev ? { ...prev, drawMode: !prev.drawMode } : null
+                      )
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                      isDrawingActive
+                        ? 'bg-[#059669] border-[#34D399] text-white'
+                        : 'bg-[#1E293B] border-[#334155] hover:border-[#34D399] text-[#A7F3D0]'
+                    }`}
+                  >
+                    <PenTool className="w-3.5 h-3.5" />
+                    <span>{isDrawingActive ? 'Mode dessin actif' : 'Dessiner / Flèches'}</span>
+                  </button>
+                )}
+
+                {!isTeacher && canDrawInLightbox && !isDrawingActive && studentOwnDrawings.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={submittingZoomAnnotation}
+                    onClick={() => void handleSubmitStudentAnnotatedPage()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white text-xs font-bold shadow cursor-pointer shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>
+                      {submittingZoomAnnotation
+                        ? 'Envoi…'
+                        : `Envoyer au prof (${studentOwnDrawings.length})`}
+                    </span>
+                  </button>
+                )}
+
+                {livePages && livePages.length > 1 && (
+                  <div className="inline-flex items-center rounded-xl bg-[#1E293B] border border-[#334155] p-0.5">
+                    <button
+                      type="button"
+                      disabled={zIdx <= 0}
+                      onClick={() =>
+                        openZoomForPages(
+                          livePages,
+                          zIdx - 1,
+                          zoomImage.captionPrefix,
+                          Boolean(zoomImage.drawMode),
+                          zoomImage.editContext
+                        )
+                      }
+                      aria-label="Page précédente"
+                      className="p-1.5 rounded-lg hover:bg-[#334155] disabled:opacity-35 text-white cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={zIdx >= livePages.length - 1}
+                      onClick={() =>
+                        openZoomForPages(
+                          livePages,
+                          zIdx + 1,
+                          zoomImage.captionPrefix,
+                          Boolean(zoomImage.drawMode),
+                          zoomImage.editContext
+                        )
+                      }
+                      aria-label="Page suivante"
+                      className="p-1.5 rounded-lg hover:bg-[#334155] disabled:opacity-35 text-white cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setZoomImage(null)}
+                  aria-label="Fermer l’aperçu"
+                  className="p-2 rounded-xl bg-[#1E293B] hover:bg-[#334155] text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {isDrawingActive && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="mb-2 rounded-xl bg-[#0F172A]/95 border border-[#334155] px-3 py-1.5 shadow-lg flex flex-wrap items-center gap-2"
+              >
+                <BoardDrawingControls
+                  tool={zoomDrawTool}
+                  color={zoomDrawColor}
+                  width={zoomDrawWidth}
+                  strokeCount={activeStrokeCount}
+                  onChangeTool={setZoomDrawTool}
+                  onChangeColor={setZoomDrawColor}
+                  onChangeWidth={setZoomDrawWidth}
+                  onUndo={() => {
+                    if (isTeacher && zoomImage.editContext) {
+                      setBoardPageDrawings(
+                        zoomImage.editContext.visibility,
+                        zIdx,
+                        teacherPageDrawings.slice(0, -1),
+                        zoomImage.editContext.targetGroupId,
+                        zoomImage.editContext.targetStudentId
+                      );
+                    } else {
+                      setStudentZoomDrawings((prev) => ({
+                        ...prev,
+                        [studentZoomKey]: (prev[studentZoomKey] ?? []).slice(0, -1),
+                      }));
+                    }
+                  }}
+                  onClear={() => {
+                    if (isTeacher && zoomImage.editContext) {
+                      setBoardPageDrawings(
+                        zoomImage.editContext.visibility,
+                        zIdx,
+                        [],
+                        zoomImage.editContext.targetGroupId,
+                        zoomImage.editContext.targetStudentId
+                      );
+                    } else {
+                      setStudentZoomDrawings((prev) => ({
+                        ...prev,
+                        [studentZoomKey]: [],
+                      }));
+                    }
+                  }}
+                />
+                {!isTeacher && (
+                  <button
+                    type="button"
+                    disabled={submittingZoomAnnotation}
+                    onClick={() => void handleSubmitStudentAnnotatedPage()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-white text-xs font-bold shadow cursor-pointer shrink-0 disabled:opacity-50 ${
+                      studentOwnDrawings.length > 0
+                        ? 'bg-[#059669] hover:bg-[#047857]'
+                        : 'bg-[#334155] hover:bg-[#475569] text-[#E2E8F0]'
+                    }`}
+                    title={
+                      studentOwnDrawings.length > 0
+                        ? 'Envoyer le tableau avec tes annotations au professeur'
+                        : 'Entoure ou souligne d’abord un élément sur l’image'
+                    }
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>
+                      {submittingZoomAnnotation
+                        ? 'Envoi…'
+                        : studentOwnDrawings.length > 0
+                          ? `Envoyer au prof (${studentOwnDrawings.length})`
+                          : 'Envoyer au prof'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative flex items-center justify-center max-w-full"
+            >
+              <BoardDrawingOverlay
+                ref={lightboxDrawingRef}
+                drawings={liveDrawings}
+                interactive={isDrawingActive}
+                activeTool={zoomDrawTool}
+                activeColor={zoomDrawColor}
+                activeWidth={zoomDrawWidth}
+                onChangeDrawings={(next) => {
+                  if (isTeacher && zoomImage.editContext) {
+                    setBoardPageDrawings(
+                      zoomImage.editContext.visibility,
+                      zIdx,
+                      next,
+                      zoomImage.editContext.targetGroupId,
+                      zoomImage.editContext.targetStudentId
+                    );
+                  } else {
+                    const teacherStrokeIds = new Set(teacherPageDrawings.map((d) => d.id));
+                    const nextStudentStrokes = next.filter((d) => !teacherStrokeIds.has(d.id));
+                    setStudentZoomDrawings((prev) => ({
+                      ...prev,
+                      [studentZoomKey]: nextStudentStrokes,
+                    }));
+                  }
+                }}
+                className="inline-block max-w-full"
+              >
+                <img
+                  src={livePage?.imageData || zoomImage.src}
+                  alt={zoomImage.caption}
+                  draggable={false}
+                  className="max-h-[78vh] max-w-full w-auto h-auto rounded-xl object-contain border border-[#334155] block select-none"
+                />
+              </BoardDrawingOverlay>
+              {livePages && livePages.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={zIdx <= 0}
+                    onClick={() =>
+                      openZoomForPages(
+                        livePages,
+                        zIdx - 1,
+                        zoomImage.captionPrefix,
+                        Boolean(zoomImage.drawMode),
+                        zoomImage.editContext
+                      )
+                    }
+                    aria-label="Image précédente"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 z-30 p-2.5 rounded-full bg-[#0B1120]/85 hover:bg-[#0284C7] border border-[#334155] text-white shadow-xl disabled:opacity-0 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={zIdx >= livePages.length - 1}
+                    onClick={() =>
+                      openZoomForPages(
+                        livePages,
+                        zIdx + 1,
+                        zoomImage.captionPrefix,
+                        Boolean(zoomImage.drawMode),
+                        zoomImage.editContext
+                      )
+                    }
+                    aria-label="Image suivante"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 z-30 p-2.5 rounded-full bg-[#0B1120]/85 hover:bg-[#0284C7] border border-[#334155] text-white shadow-xl disabled:opacity-0 cursor-pointer"
+                  >
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+      {/* Visual Expression Whiteboard Generator Modal (Houses & Objects) */}
+      {isTeacher && (() => {
+        const targetGroup =
+          boardTargetVisibility === 'group' ? groupById.get(boardTargetGroupId) : undefined;
+        const targetStudent =
+          boardTargetVisibility === 'private'
+            ? students.find((s) => s.id === boardTargetStudentId)
+            : undefined;
+        const targetSummaryLabel =
+          boardTargetVisibility === 'group'
+            ? `Sous-groupe : ${targetGroup?.name || 'sélectionné'}`
+            : boardTargetVisibility === 'private'
+              ? `Tableau privé : ${targetStudent?.name || 'élève sélectionné'}`
+              : 'Tableau public (toute la classe)';
+        const hasExistingBoard = Boolean(
+          boardTargetVisibility === 'group'
+            ? boardTargetGroupId
+              ? room.groupExercises?.[boardTargetGroupId]
+              : null
+            : boardTargetVisibility === 'private'
+              ? boardTargetStudentId
+                ? room.privateExercises?.[boardTargetStudentId]
+                : null
+              : room.exercise
+        );
+        return (
+          <>
+            <VisualExpressionBoardModal
+              open={visualExprModalOpen}
+              targetSummaryLabel={targetSummaryLabel}
+              hasExistingBoard={hasExistingBoard}
+              onClose={() => setVisualExprModalOpen(false)}
+              onPublishToBoard={(imageDataUrl, title, append) => {
+                publishBoardImage(imageDataUrl, title, append);
+                showToast(`Expression « ${title} » affichée au tableau !`, 'success');
+              }}
+            />
+            <GeometryStudioModal
+              open={geometryModalOpen}
+              initialDocument={savedGeometryDoc}
+              confirmLabel="Publier au tableau"
+              targetSummaryLabel={targetSummaryLabel}
+              hasExistingBoard={hasExistingBoard}
+              allowTransparentBackground={false}
+              onClose={() => setGeometryModalOpen(false)}
+              onConfirm={(doc, imageDataUrl, append) => {
+                const title = doc.title.trim() || 'Figure géométrique';
+                setSavedGeometryDoc(doc);
+                publishBoardImage(imageDataUrl, title, append);
+                setGeometryModalOpen(false);
+                showToast(`Figure « ${title} » affichée au tableau !`, 'success');
+              }}
+            />
+            <VideoBoardPickerModal
+              open={videoPickerModalOpen}
+              roomCode={room.code}
+              teacherMediaToken={teacherMediaToken}
+              onClose={() => setVideoPickerModalOpen(false)}
+              onPublishUploadedVideo={(videoId, title) => {
+                sendWs({
+                  type: 'class:set_board_video',
+                  roomCode: room.code,
+                  kind: 'uploaded',
+                  videoId,
+                  title,
+                });
+              }}
+              onPublishLinkVideo={(url, title, kind) => {
+                sendWs({
+                  type: 'class:set_board_video',
+                  roomCode: room.code,
+                  kind,
+                  url,
+                  title,
+                });
+              }}
+            />
+          </>
+        );
+      })()}
+
+      {/* Direct Course Share Link Modal (Trainer) */}
+      {isTeacher && (
+        <CourseShareModal
+          open={shareModalOpen}
+          roomCode={room.code}
+          roomTitle={room.title}
+          teacherName={room.teacherName}
+          isOpenClass={Boolean(room.isOpen)}
+          scheduledStartAt={room.scheduledStartAt}
+          plannedDurationMin={room.plannedDurationMin}
+          shareUrl={`${getPublicAppOrigin()}/?class=${encodeURIComponent(room.code)}`}
+          onClose={() => setShareModalOpen(false)}
+        />
+      )}
+
+      {/* LaTeX Math Board Fullscreen Lightbox Modal (for Students and Teacher) */}
+      {latexFullscreenOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={zoomImage.caption}
-          onClick={() => setZoomImage(null)}
-          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-3 sm:p-6"
+          className="fixed inset-0 z-50 bg-[#0B1120]/95 backdrop-blur-md flex flex-col p-3 sm:p-6 overflow-hidden animate-in fade-in duration-200"
+          onClick={() => setLatexFullscreenOpen(false)}
         >
+          {/* Header */}
           <div
+            className="w-full flex flex-wrap items-center justify-between gap-3 pb-3 mb-2 border-b border-[#26334D] text-white shrink-0"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl flex items-center justify-between gap-3 mb-2 text-white"
           >
-            <span className="text-sm font-semibold truncate">{zoomImage.caption}</span>
-            <button
-              type="button"
-              onClick={() => setZoomImage(null)}
-              aria-label="Fermer l’aperçu"
-              className="p-2 rounded-xl bg-[#1E293B] hover:bg-[#334155] text-white cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="p-1.5 rounded-lg bg-[#0369A1]/40 border border-[#38BDF8]/40 text-[#38BDF8]">
+                <Sparkles className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-bold text-white truncate">
+                    {room.title || 'Tableau Mathématiques & LaTeX'}
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-md bg-[#0284C7]/20 border border-[#38BDF8]/40 text-[10px] font-bold text-[#7DD3FC] uppercase tracking-wider">
+                    Plein écran
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Formateur : {room.teacherName} · {boardLatexBlocks.length} formule{boardLatexBlocks.length > 1 ? 's' : ''} en direct
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="inline-flex items-center rounded-lg bg-[#111A2E] border border-[#334155] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setLatexZoomLevel('normal')}
+                  className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                    latexZoomLevel === 'normal' ? 'bg-[#0284C7] text-white' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Normal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLatexZoomLevel('large')}
+                  className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                    latexZoomLevel === 'large' ? 'bg-[#0284C7] text-white' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Grand
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLatexZoomLevel('xlarge')}
+                  className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                    latexZoomLevel === 'xlarge' ? 'bg-[#0284C7] text-white' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Très grand
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setLatexFullscreenOpen(false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E293B] hover:bg-[#334155] border border-[#475569] text-xs font-bold text-white cursor-pointer"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>Fermer</span>
+              </button>
+            </div>
           </div>
-          <img
-            src={zoomImage.src}
-            alt={zoomImage.caption}
+
+          {/* Formulas Display */}
+          <div
+            className="flex-1 w-full overflow-y-auto px-2 py-4 space-y-4 flex flex-col items-center justify-start select-text"
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[85vh] max-w-full rounded-xl object-contain border border-[#334155]"
-          />
+          >
+            {boardLatexBlocks.map((block, idx) => {
+              const blockDrawings = block.drawings ?? [];
+              return (
+                <div
+                  key={block.id}
+                  className="w-full max-w-4xl rounded-2xl bg-[#111A2E]/90 border border-[#26334D] p-4 sm:p-6 shadow-xl space-y-3"
+                >
+                  <div className="flex items-center justify-between border-b border-[#1E293B] pb-2 text-[11px] font-bold text-[#64748B]">
+                    <span>Bloc {idx + 1}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(block.latex);
+                        setCopiedLatexId(block.id);
+                        window.setTimeout(() => setCopiedLatexId((p) => (p === block.id ? null : p)), 1600);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1E293B] hover:bg-[#293548] text-[#CBD5E1] cursor-pointer"
+                    >
+                      {copiedLatexId === block.id ? (
+                        <Check className="w-3 h-3 text-[#34D399]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedLatexId === block.id ? 'Copié' : 'Copier LaTeX'}</span>
+                    </button>
+                  </div>
+                  <div className="flex justify-center overflow-x-auto py-2">
+                    <BoardDrawingOverlay
+                      drawings={blockDrawings}
+                      interactive={false}
+                      className={`inline-block shrink-0 ${
+                        latexZoomLevel === 'normal'
+                          ? 'text-lg sm:text-xl'
+                          : latexZoomLevel === 'large'
+                            ? 'text-2xl sm:text-3xl md:text-4xl'
+                            : 'text-3xl sm:text-4xl md:text-5xl'
+                      } ${blockDrawings.length > 0 ? 'px-[2em] py-[2.8em]' : 'py-2'}`}
+                    >
+                      <LatexMathRenderer latex={block.latex} />
+                    </BoardDrawingOverlay>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
-      {/* AI Document Quiz Generator Modal */}
-      {isTeacher && (
-        <QuizGeneratorModal
-          open={quizModalOpen}
+
+      {/* Recording Modes Selection Modal */}
+      {recordingModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150"
+          onClick={() => setRecordingModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-[#131C31] border border-[#26334D] shadow-2xl p-5 sm:p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#26334D]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#EF4444]/20 border border-[#EF4444]/40 flex items-center justify-center text-[#EF4444]">
+                  <CircleDot className="w-5 h-5 animate-pulse" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">Enregistrer la séance</h3>
+                  <p className="text-xs text-[#94A3B8]">Sélectionnez le mode de capture</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRecordingModalOpen(false)}
+                className="p-1.5 rounded-lg bg-[#1E293B] hover:bg-[#334155] text-[#94A3B8] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {/* Option 1 : Tout l'écran */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingModalOpen(false);
+                  if (supportsDisplayCapture) {
+                    void startRecording('video', 'display');
+                  } else {
+                    showToast(
+                      "Le partage 'Tout l'écran' est disponible sur navigateur d'ordinateur (PC/Mac). Sur mobile/tablette, utilisez l'enregistrement 'Tableau + LaTeX' ou 'Audio'.",
+                      'info'
+                    );
+                  }
+                }}
+                className={`w-full p-4 rounded-xl border text-left flex items-start gap-3.5 transition-all cursor-pointer ${
+                  supportsDisplayCapture
+                    ? 'bg-[#111A2E] hover:bg-[#1E293B] border-[#38BDF8]/60 hover:border-[#38BDF8]'
+                    : 'bg-[#111A2E]/70 border-[#334155]'
+                }`}
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#0369A1]/30 border border-[#38BDF8]/40 flex items-center justify-center text-[#38BDF8] shrink-0 mt-0.5">
+                  <Monitor className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white">Tout l&apos;écran de l&apos;application</span>
+                    {supportsDisplayCapture ? (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#0284C7]/20 border border-[#38BDF8]/40 text-[#7DD3FC]">
+                        Partage d&apos;écran
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#334155] text-[#CBD5E1]">
+                        Ordinateur (PC/Mac)
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#94A3B8] mt-1">
+                    Capture l&apos;intégralité de la fenêtre de cours ou de votre écran avec le son direct et le filtre podcast.
+                  </p>
+                  {!supportsDisplayCapture && (
+                    <p className="text-[11px] text-[#FBBF24] mt-1.5">
+                      💡 Disponible sur navigateur ordinateur avec partage d&apos;écran.
+                    </p>
+                  )}
+                </div>
+              </button>
+
+              {/* Option 2 : Vidéo Tableau & LaTeX */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingModalOpen(false);
+                  void startRecording('video', 'board');
+                }}
+                className="w-full p-4 rounded-xl border border-[#EF4444]/60 bg-[#111A2E] hover:bg-[#1E293B] hover:border-[#EF4444] text-left flex items-start gap-3.5 transition-all cursor-pointer"
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#7F1D1D]/30 border border-[#EF4444]/40 flex items-center justify-center text-[#EF4444] shrink-0 mt-0.5">
+                  <Video className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white">Vidéo (Tableau + Formules LaTeX)</span>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#7F1D1D]/30 border border-[#EF4444]/40 text-[#FECACA]">
+                      Automatique HD
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#94A3B8] mt-1">
+                    Génère une vidéo HD synchronisant le tableau blanc/noir, les exercices, les formules LaTeX et la voix de la classe.
+                  </p>
+                </div>
+              </button>
+
+              {/* Option 3 : Audio seul */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingModalOpen(false);
+                  void startRecording('audio');
+                }}
+                className="w-full p-4 rounded-xl border border-[#334155] bg-[#111A2E] hover:bg-[#1E293B] hover:border-[#38BDF8] text-left flex items-start gap-3.5 transition-all cursor-pointer"
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#065F46]/30 border border-[#34D399]/40 flex items-center justify-center text-[#34D399] shrink-0 mt-0.5">
+                  <Volume2 className="w-5 h-5" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white">Audio seul (Filtre Podcast HD)</span>
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#064E3B] border border-[#34D399]/40 text-[#A7F3D0]">
+                      Léger
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#94A3B8] mt-1">
+                    Enregistre tous les échanges vocaux de la session avec le filtre audio studio broadcast.
+                  </p>
+                </div>
+              </button>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setRecordingModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-[#1E293B] hover:bg-[#334155] text-xs font-semibold text-[#CBD5E1] cursor-pointer"
+              >
+                Annuler
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Handwriting-to-LaTeX & Freehand Drawing Annotations Mode */}
+      {isTeacher && showHandwritingLatex && (
+        <HandwritingLatexOverlay
+          courseTitle={room.title}
           trainerAuthToken={trainerAuthToken}
-          groups={groups}
-          students={students}
-          defaultVisibility={boardTargetVisibility}
-          defaultGroupId={boardTargetGroupId}
-          defaultStudentId={boardTargetStudentId}
-          onClose={() => setQuizModalOpen(false)}
-          onPublish={(payload: PublishQuizPayload) => {
-            const ok = sendWs({
-              type: 'class:publish_quiz',
-              roomCode: room.code,
-              ...payload,
-            });
-            if (ok) {
-              setTeacherTab('quiz');
-              setMobilePane('work');
-              showToast(`Test « ${payload.title} » publié aux élèves !`, 'success');
-            }
+          existingBlockCount={boardLatexBlocks.length}
+          initialBlock={handwritingLaunchTarget?.block ?? null}
+          initialTool={handwritingLaunchTarget?.tool ?? 'write'}
+          onUpsertBlock={upsertBoardLatexBlock}
+          onSetBlockDrawings={setBoardLatexDrawings}
+          onClose={() => {
+            setShowHandwritingLatex(false);
+            setHandwritingLaunchTarget(null);
           }}
         />
       )}
+      {/* PDF Selected Pages Picker Modal for Normal Board */}
+      {isTeacher && pdfPickerState && (
+        <Suspense fallback={null}>
+          <PdfPagePickerModal
+            open={true}
+            file={pdfPickerState.file}
+            baseTitle={exerciseTitleInput}
+            existingBoardPageCount={(() => {
+              const targetEx =
+                boardTargetVisibility === 'group'
+                  ? boardTargetGroupId
+                    ? room.groupExercises?.[boardTargetGroupId]
+                    : null
+                  : boardTargetVisibility === 'private'
+                    ? boardTargetStudentId
+                      ? room.privateExercises?.[boardTargetStudentId]
+                      : null
+                    : room.exercise;
+              return targetEx ? getNormalizedBoardPages(targetEx).length : 0;
+            })()}
+            defaultAppend={Boolean(pdfPickerState.defaultAppend)}
+            onClose={() => setPdfPickerState(null)}
+            onConfirmPages={(renderedPages: RenderedPdfBoardPage[], append: boolean) => {
+              if (!room || renderedPages.length === 0) return;
+              for (let i = 0; i < renderedPages.length; i += 1) {
+                const pg = renderedPages[i];
+                sendWs({
+                  type: 'class:set_exercise',
+                  roomCode: room.code,
+                  title: pg.title,
+                  imageData: pg.imageData,
+                  append: i === 0 ? append : true,
+                  visibility: boardTargetVisibility,
+                  targetGroupId: boardTargetVisibility === 'group' ? boardTargetGroupId : undefined,
+                  targetStudentId:
+                    boardTargetVisibility === 'private' ? boardTargetStudentId : undefined,
+                });
+              }
+              setPdfPickerState(null);
+              showToast(
+                `${renderedPages.length} page${renderedPages.length > 1 ? 's' : ''} PDF publiée${renderedPages.length > 1 ? 's' : ''} au tableau !`,
+                'success'
+              );
+            }}
+          />
+        </Suspense>
+      )}
+      {trainerAttendanceModal}
     </div>
   );
 };

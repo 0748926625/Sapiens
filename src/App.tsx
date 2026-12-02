@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   GraduationCap,
+  Lightbulb,
   Maximize2,
   Menu,
   Minimize2,
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
   Swords,
   User,
+  Video,
   WifiOff,
   Youtube,
 } from 'lucide-react';
@@ -21,14 +23,21 @@ import { MatchingGameStage } from './components/MatchingGameStage';
 import { FormulaMemoModal } from './components/FormulaMemoModal';
 import { MultiplayerArena } from './components/MultiplayerArena';
 import { ClassroomArena } from './components/ClassroomArena';
+import { TutorialGeneratorStudio } from './components/TutorialGeneratorStudio';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RolePortalScreen } from './components/RolePortalScreen';
 import { StudentHubScreen } from './components/StudentHubScreen';
 import { AdminModal } from './components/AdminModal';
 import { TrainerProfilesModal } from './components/TrainerProfilesModal';
+import { StudentFormationRequestsModal } from './components/StudentFormationRequestsModal';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { apiUrl } from './utils/serverUrl';
-import type { PortalRole } from './types/auth';
+import type { PortalRole, StudentFormationRequestRecord } from './types/auth';
+import {
+  ensureTrainerProfileInFirestore,
+  signOutTrainerGoogle,
+  subscribeTrainerAuth,
+} from './services/firebaseTrainerService';
 
 const STORAGE_KEY = 'calcul_litteral_paires_v1';
 
@@ -47,16 +56,23 @@ export default function App() {
   });
   const [trainerToken, setTrainerToken] = useState<string | null>(null);
   const [trainerLabel, setTrainerLabel] = useState<string | null>(null);
+  const [isGoogleTrainer, setIsGoogleTrainer] = useState(false);
+  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
+  const [formationRequestsOpen, setFormationRequestsOpen] = useState(false);
+  const [openFormationRequestsCount, setOpenFormationRequestsCount] = useState(0);
+  const [prefillCourseRequest, setPrefillCourseRequest] =
+    useState<StudentFormationRequestRecord | null>(null);
+  const [prefillJoinCode, setPrefillJoinCode] = useState<string | null>(null);
   const [profilesModal, setProfilesModal] = useState<{
     open: boolean;
     mode: 'directory' | 'editor';
     trainerId?: string | null;
   }>({ open: false, mode: 'directory', trainerId: null });
 
-  const [mode, setMode] = useState<'solo' | 'challenge' | 'classroom'>(() => {
+  const [mode, setMode] = useState<'solo' | 'challenge' | 'classroom' | 'tutorial'>(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('class')) return 'classroom';
     if (params.get('room')) return 'challenge';
@@ -93,6 +109,56 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeTrainerAuth((user) => {
+      if (!active) return;
+      if (!user) {
+        setIsGoogleTrainer(false);
+        setGoogleUserEmail(null);
+        return;
+      }
+      if (!user.emailVerified) {
+        return;
+      }
+      setIsGoogleTrainer(true);
+      setGoogleUserEmail(user.email ?? null);
+      void ensureTrainerProfileInFirestore(user)
+        .then((prof) => {
+          if (active && prof.displayName) {
+            setTrainerLabel((prev) => prev || prof.displayName);
+          }
+        })
+        .catch(() => {
+          // Firestore profile creation retried when opening profile modal
+        });
+
+      void user
+        .getIdToken()
+        .then((idToken) =>
+          fetch(apiUrl('/api/auth/trainer/google'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken }),
+          })
+        )
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { token?: string; label?: string | null } | null) => {
+          if (!active || !data?.token) return;
+          setTrainerToken(data.token);
+          setTrainerLabel(data.label || user.displayName || user.email || 'Formateur Google');
+        })
+        .catch(() => {
+          // Offline or transient error
+        });
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('room') || params.get('class')) return;
     let cancelled = false;
@@ -116,6 +182,21 @@ export default function App() {
     };
   }, []);
 
+  const refreshFormationRequestsCount = () => {
+    fetch(apiUrl('/api/student-formation-requests'))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { requests?: StudentFormationRequestRecord[] } | null) => {
+        if (Array.isArray(data?.requests)) {
+          setOpenFormationRequestsCount(
+            data.requests.filter((r) => r.status === 'pending').length
+          );
+        }
+      })
+      .catch(() => {
+        // ignore network errors
+      });
+  };
+
   useEffect(() => {
     let cancelled = false;
     const refreshPendingCount = () => {
@@ -124,6 +205,18 @@ export default function App() {
         .then((data: { pendingRequestsCount?: number } | null) => {
           if (!cancelled && typeof data?.pendingRequestsCount === 'number') {
             setPendingRequestsCount(data.pendingRequestsCount);
+          }
+        })
+        .catch(() => {
+          // ignore network errors
+        });
+      fetch(apiUrl('/api/student-formation-requests'))
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { requests?: StudentFormationRequestRecord[] } | null) => {
+          if (!cancelled && Array.isArray(data?.requests)) {
+            setOpenFormationRequestsCount(
+              data.requests.filter((r) => r.status === 'pending').length
+            );
           }
         })
         .catch(() => {
@@ -168,12 +261,22 @@ export default function App() {
   };
 
   const handleReturnToPortal = () => {
-    if (portalRole === 'trainer') {
+    if (portalRole === 'trainer' && !isGoogleTrainer) {
       setTrainerToken(null);
       setTrainerLabel(null);
     }
     setStudentSection(null);
     setPortalRole(null);
+  };
+
+  const handleTrainerLogout = () => {
+    if (isGoogleTrainer) {
+      void signOutTrainerGoogle().catch(() => undefined);
+    }
+    setIsGoogleTrainer(false);
+    setGoogleUserEmail(null);
+    setTrainerToken(null);
+    setTrainerLabel(null);
   };
 
   return (
@@ -182,6 +285,8 @@ export default function App() {
         <RolePortalScreen
           hasTrainerAccess={Boolean(effectiveTrainerToken)}
           trainerLabel={trainerLabel || (adminToken ? 'Admin' : null)}
+          isGoogleTrainer={isGoogleTrainer}
+          googleUserEmail={googleUserEmail}
           pendingRequestsCount={pendingRequestsCount}
           onSelectStudent={() => {
             setPortalRole('student');
@@ -195,6 +300,7 @@ export default function App() {
             setPortalRole('trainer');
             setMode('classroom');
           }}
+          onTrainerLogout={effectiveTrainerToken ? handleTrainerLogout : undefined}
           onEnterTrainerDirect={() => {
             setStudentSection(null);
             setPortalRole('trainer');
@@ -204,10 +310,16 @@ export default function App() {
           onOpenTrainerProfiles={() =>
             setProfilesModal({ open: true, mode: 'directory', trainerId: null })
           }
+          onOpenTutorialStudio={() => {
+            setStudentSection(null);
+            setPortalRole('trainer');
+            setMode('tutorial');
+          }}
         />
       ) : portalRole === 'student' && studentSection === null ? (
         <StudentHubScreen
           isOnline={isOnline}
+          openFormationRequestsCount={openFormationRequestsCount}
           onSelectPractice={() => {
             setStudentSection('practice');
             setMode('solo');
@@ -226,6 +338,7 @@ export default function App() {
               trainerId: trainerId ?? null,
             })
           }
+          onOpenFormationRequests={() => setFormationRequestsOpen(true)}
         />
       ) : (
         <div
@@ -388,6 +501,18 @@ export default function App() {
                         <GraduationCap className="w-3.5 h-3.5" />
                         <span>Classe</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setMode('tutorial')}
+                        className={`inline-flex items-center gap-1 px-1.5 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                          mode === 'tutorial'
+                            ? 'bg-[#D97706] text-white'
+                            : 'text-[#94A3B8] hover:text-[#F8FAFC]'
+                        }`}
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>Tuto</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -437,7 +562,13 @@ export default function App() {
                 ) : (
                   <div className="hidden xl:flex items-center text-xs font-medium text-[#94A3B8] whitespace-nowrap">
                     {!isOnline ? (
-                      <span className="text-[#FBBF24]">Hors connexion · Mode Solo disponible</span>
+                      <span className="text-[#FBBF24]">
+                        {mode === 'tutorial'
+                          ? 'Hors connexion · Studio Générateur de Tuto actif'
+                          : 'Hors connexion · Mode Solo & Studio Tuto disponibles'}
+                      </span>
+                    ) : mode === 'tutorial' ? (
+                      <span>Mode Générateur de Tuto · Vidéos explicatives &amp; enregistrement local</span>
                     ) : mode === 'classroom' ? (
                       <span>
                         {portalRole === 'trainer'
@@ -593,6 +724,25 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setMobileHeaderMenuOpen(false);
+                            setFormationRequestsOpen(true);
+                          }}
+                          className="w-full min-h-[42px] px-3 py-2 rounded-xl text-left text-xs font-semibold text-[#BAE6FD] hover:bg-[#1E293B] flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            <Lightbulb className="w-4 h-4 text-[#38BDF8] shrink-0" />
+                            <span>Demandes de formations</span>
+                          </span>
+                          {openFormationRequestsCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#0284C7] text-white font-mono text-[11px] font-bold tabular-nums">
+                              {openFormationRequestsCount}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileHeaderMenuOpen(false);
                             handleReturnToPortal();
                           }}
                           className="w-full min-h-[42px] px-3 py-2 rounded-xl text-left text-xs font-semibold text-[#E2E8F0] hover:bg-[#1E293B] flex items-center gap-2.5 cursor-pointer"
@@ -734,13 +884,29 @@ export default function App() {
                 isFullscreen={isFullscreen}
                 onBackToSolo={() => setMode('solo')}
               />
+            ) : mode === 'tutorial' ? (
+              <TutorialGeneratorStudio
+                authorName={trainerLabel || 'Formateur'}
+                isOnline={isOnline}
+                trainerAuthToken={effectiveTrainerToken}
+                onExit={() => setMode(isOnline ? 'classroom' : 'solo')}
+              />
             ) : (
               <ClassroomArena
                 portalRole={portalRole}
                 trainerAuthToken={effectiveTrainerToken}
+                prefillCourseRequest={prefillCourseRequest}
+                onClearPrefillCourseRequest={() => setPrefillCourseRequest(null)}
+                prefillJoinCode={prefillJoinCode}
+                onClearPrefillJoinCode={() => setPrefillJoinCode(null)}
+                openFormationRequestsCount={openFormationRequestsCount}
+                onOpenFormationRequests={() => setFormationRequestsOpen(true)}
+                onFormationRequestUpdated={refreshFormationRequestsCount}
                 onRequireTrainerAuth={() => {
-                  setTrainerToken(null);
-                  setTrainerLabel(null);
+                  if (!isGoogleTrainer) {
+                    setTrainerToken(null);
+                    setTrainerLabel(null);
+                  }
                   setStudentSection(null);
                   setPortalRole(null);
                 }}
@@ -751,6 +917,7 @@ export default function App() {
                     trainerId: opts?.trainerId ?? null,
                   })
                 }
+                onOpenTutorialStudio={() => setMode('tutorial')}
                 onBackToSolo={() => {
                   if (portalRole === 'student') {
                     setStudentSection('practice');
@@ -799,6 +966,27 @@ export default function App() {
           if (trainerToken) {
             setTrainerLabel(profile.displayName);
           }
+        }}
+      />
+
+      <StudentFormationRequestsModal
+        open={formationRequestsOpen}
+        viewerRole={portalRole === 'trainer' ? 'trainer' : 'student'}
+        trainerAuthToken={effectiveTrainerToken}
+        adminToken={adminToken}
+        onClose={() => setFormationRequestsOpen(false)}
+        onOpenCountChange={setOpenFormationRequestsCount}
+        onCreateCourseFromRequest={(reqItem) => {
+          setPrefillCourseRequest(reqItem);
+          setStudentSection(null);
+          setPortalRole('trainer');
+          setMode('classroom');
+        }}
+        onJoinClassCode={(code) => {
+          setPrefillJoinCode(code);
+          setPortalRole('student');
+          setStudentSection('course');
+          setMode('classroom');
         }}
       />
     </>

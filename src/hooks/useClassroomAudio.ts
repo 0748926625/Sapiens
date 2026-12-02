@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClassroomParticipant, RtcSignalPayload } from '../types/classroom';
+import { apiUrl } from '../utils/serverUrl';
+import {
+  acquirePodcastMicrophone,
+  createPodcastAudioProcessor,
+  type PodcastAudioProcessor,
+} from '../utils/podcastAudioFilter';
+
+export type TurnProviderStatus = 'loading' | 'cloudflare' | 'stun-only';
 
 interface UseClassroomAudioParams {
   roomCode: string | null;
@@ -23,29 +31,24 @@ interface RemoteTrackEntry {
   cleanup: () => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-  ],
-  iceCandidatePoolSize: 2,
-};
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  {
+    urls: [
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.l.google.com:19302',
+      'stun:stun1.l.google.com:19302',
+    ],
+  },
+];
 
-const isAppleWebKit = (): boolean => {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  const isIos =
-    /iPad|iPhone|iPod/.test(ua) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  if (isIos) return true;
-  return (
-    /AppleWebKit/.test(ua) &&
-    !/Chrome|Chromium|Edg|OPR|Android/.test(ua)
-  );
-};
+const buildRtcConfig = (
+  iceServers: RTCIceServer[],
+  forceRelay: boolean
+): RTCConfiguration => ({
+  iceServers,
+  iceCandidatePoolSize: 2,
+  iceTransportPolicy: forceRelay ? 'relay' : 'all',
+});
 
 const getMicFailureMessage = (err: unknown): string => {
   const name = (err as { name?: string } | null)?.name || '';
@@ -72,6 +75,59 @@ const isPcConnected = (pc: RTCPeerConnection | undefined): boolean =>
         pc.iceConnectionState === 'completed')
   );
 
+const downsampleToInt16Base64 = (
+  input: Float32Array,
+  inputRate: number,
+  targetRate = 16000
+): string => {
+  const ratio = inputRate > targetRate ? inputRate / targetRate : 1;
+  const outLen = Math.max(1, Math.floor(input.length / ratio));
+  const bytes = new Uint8Array(outLen * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < outLen; i++) {
+    const srcIdx = Math.min(input.length - 1, i * ratio);
+    const idx0 = Math.floor(srcIdx);
+    const idx1 = Math.min(input.length - 1, idx0 + 1);
+    const frac = srcIdx - idx0;
+    const sample = input[idx0] * (1 - frac) + input[idx1] * frac;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(i * 2, int16, true);
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x2000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x2000));
+  }
+  return btoa(binary);
+};
+
+const decodeInt16Base64ToFloat32 = (
+  pcmBase64: string
+): { samples: Float32Array<ArrayBuffer>; peak: number } | null => {
+  try {
+    const binary = atob(pcmBase64);
+    const byteLen = binary.length - (binary.length % 2);
+    if (byteLen < 2) return null;
+    const bytes = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const view = new DataView(bytes.buffer);
+    const sampleCount = byteLen / 2;
+    const samples = new Float32Array(new ArrayBuffer(sampleCount * 4));
+    let peak = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      const val = view.getInt16(i * 2, true) / 32768;
+      samples[i] = val;
+      const abs = Math.abs(val);
+      if (abs > peak) peak = abs;
+    }
+    return { samples, peak };
+  } catch {
+    return null;
+  }
+};
+
 export const useClassroomAudio = ({
   roomCode,
   myId,
@@ -87,10 +143,23 @@ export const useClassroomAudio = ({
   const [connectedPeerIds, setConnectedPeerIds] = useState<string[]>([]);
   const [receivingAudioPeerIds, setReceivingAudioPeerIds] = useState<string[]>([]);
   const [speakingPeerIds, setSpeakingPeerIds] = useState<string[]>([]);
+  const [turnProvider, setTurnProvider] = useState<TurnProviderStatus>('loading');
+  const [forceTurnRelay, setForceTurnRelay] = useState(false);
+
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const turnProviderRef = useRef<TurnProviderStatus>('loading');
+  const forceTurnRelayRef = useRef(false);
+  forceTurnRelayRef.current = forceTurnRelay;
+  const iceReadyPromiseRef = useRef<Promise<void> | null>(null);
+  const iceFetchedForRoomRef = useRef<string | null>(null);
 
   const localStreamRef = useRef<MediaStream | null>(null);
+  const localRawStreamRef = useRef<MediaStream | null>(null);
+  const localProcessorRef = useRef<PodcastAudioProcessor | null>(null);
   const micActiveRef = useRef(false);
   micActiveRef.current = micActive;
+  const togglingMicRef = useRef(false);
+  const micWatchdogTimerRef = useRef<number | null>(null);
 
   const sendWsRef = useRef(sendWs);
   sendWsRef.current = sendWs;
@@ -117,8 +186,12 @@ export const useClassroomAudio = ({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const remoteMixBusRef = useRef<GainNode | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
+  const speakerOutputGainRef = useRef<GainNode | null>(null);
   const recorderDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const localRecorderSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const wsPcmSenderCleanupRef = useRef<(() => void) | null>(null);
+  const wsNextPlayTimeRef = useRef<Map<string, number>>(new Map());
+  const wsReceivingUntilRef = useRef<Map<string, number>>(new Map());
   const analyserBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const speakingHoldUntilRef = useRef<Map<string, number>>(new Map());
 
@@ -166,6 +239,7 @@ export const useClassroomAudio = ({
     ctx: AudioContext;
     remoteMixBus: GainNode;
     masterGain: GainNode;
+    speakerOutputGain: GainNode;
   } | null => {
     if (typeof window === 'undefined') return null;
     const Ctx =
@@ -175,45 +249,142 @@ export const useClassroomAudio = ({
 
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
       try {
-        const ctx = new Ctx();
+        const ctx = new Ctx({ latencyHint: 'interactive' });
         const remoteMixBus = ctx.createGain();
         remoteMixBus.gain.value = 1;
         const masterGain = ctx.createGain();
-        masterGain.gain.value = speakerMutedRef.current ? 0 : 1;
-        remoteMixBus.connect(masterGain);
-        masterGain.connect(ctx.destination);
+        masterGain.gain.value = 0;
+        const speakerOutputGain = ctx.createGain();
+        speakerOutputGain.gain.value = speakerMutedRef.current ? 0 : 1;
+        speakerOutputGain.connect(ctx.destination);
+        // Native <audio> handles WebRTC tracks (hardware AEC); speakerOutputGain plays WebSocket PCM fallback frames.
         audioCtxRef.current = ctx;
         remoteMixBusRef.current = remoteMixBus;
         masterGainRef.current = masterGain;
+        speakerOutputGainRef.current = speakerOutputGain;
       } catch {
         return null;
       }
     }
 
-    if (audioCtxRef.current && (!remoteMixBusRef.current || !masterGainRef.current)) {
+    if (
+      audioCtxRef.current &&
+      (!remoteMixBusRef.current || !masterGainRef.current || !speakerOutputGainRef.current)
+    ) {
       try {
         const remoteMixBus = remoteMixBusRef.current ?? audioCtxRef.current.createGain();
         remoteMixBus.gain.value = 1;
         const masterGain = masterGainRef.current ?? audioCtxRef.current.createGain();
-        masterGain.gain.value = speakerMutedRef.current ? 0 : 1;
-        remoteMixBus.connect(masterGain);
-        masterGain.connect(audioCtxRef.current.destination);
+        masterGain.gain.value = 0;
+        let speakerOutputGain = speakerOutputGainRef.current;
+        if (!speakerOutputGain) {
+          speakerOutputGain = audioCtxRef.current.createGain();
+          speakerOutputGain.gain.value = speakerMutedRef.current ? 0 : 1;
+          speakerOutputGain.connect(audioCtxRef.current.destination);
+        }
         remoteMixBusRef.current = remoteMixBus;
         masterGainRef.current = masterGain;
+        speakerOutputGainRef.current = speakerOutputGain;
       } catch {
         return null;
       }
     }
 
-    if (audioCtxRef.current && remoteMixBusRef.current && masterGainRef.current) {
+    if (
+      audioCtxRef.current &&
+      remoteMixBusRef.current &&
+      masterGainRef.current &&
+      speakerOutputGainRef.current
+    ) {
       return {
         ctx: audioCtxRef.current,
         remoteMixBus: remoteMixBusRef.current,
         masterGain: masterGainRef.current,
+        speakerOutputGain: speakerOutputGainRef.current,
       };
     }
     return null;
   }, []);
+
+  const fetchIceServers = useCallback(async (forceRefresh = false): Promise<void> => {
+    const code = roomCodeRef.current;
+    const selfId = myIdRef.current;
+    if (!code || !selfId) return;
+
+    if (!forceRefresh && iceFetchedForRoomRef.current === code && iceReadyPromiseRef.current) {
+      return iceReadyPromiseRef.current;
+    }
+
+    iceFetchedForRoomRef.current = code;
+    const task = (async () => {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(apiUrl('/api/classroom/ice-servers'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ roomCode: code, participantId: selfId }),
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          provider?: 'cloudflare' | 'stun-only';
+          iceServers?: RTCIceServer[];
+        };
+        if (data?.ok && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          iceServersRef.current = data.iceServers;
+          const nextProvider: TurnProviderStatus =
+            data.provider === 'cloudflare' ? 'cloudflare' : 'stun-only';
+          turnProviderRef.current = nextProvider;
+          setTurnProvider(nextProvider);
+          if (nextProvider !== 'cloudflare' && forceTurnRelayRef.current) {
+            setForceTurnRelay(false);
+          }
+          // Upgrade any existing PeerConnections with fresh Cloudflare TURN config
+          const nextCfg = buildRtcConfig(
+            iceServersRef.current,
+            nextProvider === 'cloudflare' && forceTurnRelayRef.current
+          );
+          peersRef.current.forEach((pc) => {
+            if (typeof pc.setConfiguration === 'function' && pc.connectionState !== 'closed') {
+              try {
+                pc.setConfiguration(nextCfg);
+              } catch {
+                // Ignore if browser restricts live config change
+              }
+            }
+          });
+        }
+      } catch {
+        if (turnProviderRef.current === 'loading') {
+          turnProviderRef.current = 'stun-only';
+          setTurnProvider('stun-only');
+        }
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    })();
+
+    iceReadyPromiseRef.current = task;
+    return task;
+  }, []);
+
+  const ensureIceServersReady = useCallback(async () => {
+    if (!roomCodeRef.current) return;
+    if (!iceReadyPromiseRef.current) {
+      await fetchIceServers(false);
+      return;
+    }
+    await Promise.race([
+      iceReadyPromiseRef.current,
+      new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+    ]);
+  }, [fetchIceServers]);
 
   const refreshConnectedPeers = useCallback(() => {
     const active: string[] = [];
@@ -232,6 +403,14 @@ export const useClassroomAudio = ({
     remoteTracksRef.current.forEach((entry) => {
       if (entry.track.readyState === 'live' && !entry.track.muted) {
         receivingSet.add(entry.peerId);
+      }
+    });
+    const now = Date.now();
+    wsReceivingUntilRef.current.forEach((until, peerId) => {
+      if (until > now) {
+        receivingSet.add(peerId);
+      } else {
+        wsReceivingUntilRef.current.delete(peerId);
       }
     });
     const next = Array.from(receivingSet).sort();
@@ -326,12 +505,32 @@ export const useClassroomAudio = ({
     [clearDisconnectTimer, refreshConnectedPeers, removeRemoteTracksForPeer]
   );
 
+  const stopWsPcmSender = useCallback(() => {
+    if (wsPcmSenderCleanupRef.current) {
+      wsPcmSenderCleanupRef.current();
+      wsPcmSenderCleanupRef.current = null;
+    }
+  }, []);
+
   const stopAllAudio = useCallback(() => {
+    if (micWatchdogTimerRef.current !== null) {
+      window.clearTimeout(micWatchdogTimerRef.current);
+      micWatchdogTimerRef.current = null;
+    }
+    stopWsPcmSender();
     Array.from(peersRef.current.keys()).forEach((peerId) => closePeer(peerId));
     Array.from(remoteTracksRef.current.keys()).forEach((key) => removeRemoteTrackEntry(key));
+    if (localProcessorRef.current) {
+      localProcessorRef.current.cleanup();
+      localProcessorRef.current = null;
+    }
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
+    }
+    if (localRawStreamRef.current) {
+      localRawStreamRef.current.getTracks().forEach((t) => t.stop());
+      localRawStreamRef.current = null;
     }
     if (audioContainerRef.current) {
       audioContainerRef.current.remove();
@@ -361,6 +560,14 @@ export const useClassroomAudio = ({
       }
       remoteMixBusRef.current = null;
     }
+    if (speakerOutputGainRef.current) {
+      try {
+        speakerOutputGainRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      speakerOutputGainRef.current = null;
+    }
     if (masterGainRef.current) {
       try {
         masterGainRef.current.disconnect();
@@ -373,13 +580,16 @@ export const useClassroomAudio = ({
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
+    wsNextPlayTimeRef.current.clear();
+    wsReceivingUntilRef.current.clear();
     speakingHoldUntilRef.current.clear();
+    togglingMicRef.current = false;
     setMicActive(false);
     setPlaybackBlocked(false);
     setConnectedPeerIds([]);
     setReceivingAudioPeerIds([]);
     setSpeakingPeerIds([]);
-  }, [closePeer, removeRemoteTrackEntry]);
+  }, [closePeer, removeRemoteTrackEntry, stopWsPcmSender]);
 
   const sendSignal = useCallback((targetId: string, signal: RtcSignalPayload) => {
     const code = roomCodeRef.current;
@@ -443,17 +653,14 @@ export const useClassroomAudio = ({
 
     const entries = Array.from(remoteTracksRef.current.values());
     for (const entry of entries) {
-      const usingMixer = Boolean(entry.sourceNode && mixer);
       if (entry.audioEl) {
-        // When Web Audio mixer is active, keep the sink <audio> muted so Chromium decodes
-        // RTP frames without autoplay errors or double playback.
-        entry.audioEl.muted = usingMixer ? true : speakerMutedRef.current;
+        entry.audioEl.muted = speakerMutedRef.current;
         entry.audioEl.volume = 1;
-        if (usingMixer || !speakerMutedRef.current) {
+        if (!speakerMutedRef.current) {
           try {
             await entry.audioEl.play();
           } catch (err) {
-            if (!usingMixer && (err as { name?: string } | null)?.name === 'NotAllowedError') {
+            if ((err as { name?: string } | null)?.name === 'NotAllowedError') {
               blocked = true;
             }
           }
@@ -488,14 +695,17 @@ export const useClassroomAudio = ({
             existing.analyser = analyser;
             existing.gainNode = gainNode;
             if (existing.audioEl) {
-              existing.audioEl.muted = true;
+              existing.audioEl.muted = speakerMutedRef.current;
             }
           } catch {
-            // Fallback remains on audioEl
+            // Ignore mixer tap errors
           }
         }
         if (existing.audioEl) {
-          existing.audioEl.play().catch(() => {});
+          existing.audioEl.muted = speakerMutedRef.current;
+          if (!speakerMutedRef.current) {
+            existing.audioEl.play().catch(() => {});
+          }
         }
         refreshReceivingPeers();
         evaluatePlaybackBlocked();
@@ -532,31 +742,28 @@ export const useClassroomAudio = ({
         }
       }
 
-      // On Chromium/Firefox, a muted <audio> sink guarantees WebRTC pulls & decodes RTP frames
-      // for MediaStreamAudioSourceNode without hitting browser autoplay blocks.
-      // On Apple WebKit (Safari/iOS), avoid a muted <audio> on the same stream when AudioContext
-      // mixer is active because WebKit can silence the Web Audio source when <audio>.muted = true.
-      const needAudioEl = !sourceNode || !isAppleWebKit();
+      // Always play remote audio via native <audio> so Android/iOS/Desktop hardware AEC,
+      // speaker/Bluetooth routing, and volume work reliably without AudioContext double-playback.
       let audioEl: HTMLAudioElement | null = null;
 
-      if (needAudioEl && typeof document !== 'undefined') {
+      if (typeof document !== 'undefined') {
         audioEl = document.createElement('audio');
         audioEl.autoplay = true;
         audioEl.setAttribute('playsinline', 'true');
         audioEl.setAttribute('webkit-playsinline', 'true');
         audioEl.setAttribute('autoplay', 'true');
-        audioEl.muted = sourceNode ? true : speakerMutedRef.current;
+        audioEl.muted = speakerMutedRef.current;
         audioEl.volume = 1;
         audioEl.srcObject = stream;
         const container = ensureAudioContainer();
         if (container) {
           container.appendChild(audioEl);
         }
-        if (sourceNode || !speakerMutedRef.current) {
+        if (!speakerMutedRef.current) {
           const p = audioEl.play();
           if (p && typeof p.catch === 'function') {
             p.catch((err) => {
-              if (!sourceNode && (err as { name?: string } | null)?.name === 'NotAllowedError') {
+              if ((err as { name?: string } | null)?.name === 'NotAllowedError') {
                 setPlaybackBlocked(true);
               }
             });
@@ -570,9 +777,10 @@ export const useClassroomAudio = ({
         if (activeMixer?.ctx.state === 'suspended') {
           activeMixer.ctx.resume().catch(() => {});
         }
-        if (audioEl && (sourceNode || !speakerMutedRef.current)) {
+        if (audioEl && !speakerMutedRef.current) {
+          audioEl.muted = false;
           audioEl.play().catch((err) => {
-            if (!sourceNode && (err as { name?: string } | null)?.name === 'NotAllowedError') {
+            if ((err as { name?: string } | null)?.name === 'NotAllowedError') {
               setPlaybackBlocked(true);
             }
           });
@@ -738,7 +946,12 @@ export const useClassroomAudio = ({
         closePeer(peerId);
       }
 
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(
+        buildRtcConfig(
+          iceServersRef.current,
+          turnProviderRef.current === 'cloudflare' && forceTurnRelayRef.current
+        )
+      );
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
@@ -803,10 +1016,21 @@ export const useClassroomAudio = ({
           disconnectTimersRef.current.set(peerId, timer);
         } else if (pc.iceConnectionState === 'failed') {
           clearDisconnectTimer(peerId);
+          // If Cloudflare TURN is available, escalate to relay-only on failed ICE before restarting
+          if (
+            turnProviderRef.current === 'cloudflare' &&
+            typeof pc.setConfiguration === 'function'
+          ) {
+            try {
+              pc.setConfiguration(buildRtcConfig(iceServersRef.current, true));
+            } catch {
+              // ignore
+            }
+          }
           if (micActiveRef.current && localStreamRef.current) {
             void negotiateWithPeer(peerId, pc, true);
           } else {
-            closePeer(peerId);
+            sendSignal(peerId, { kind: 'request_offer' });
           }
           return;
         }
@@ -937,11 +1161,101 @@ export const useClassroomAudio = ({
     recorderDestRef.current = null;
   }, []);
 
+  const startWsPcmSender = useCallback(
+    (stream: MediaStream, ctx?: AudioContext | null) => {
+      stopWsPcmSender();
+      const targetCtx = ctx && ctx.state !== 'closed' ? ctx : ensureAudioMixer()?.ctx;
+      if (!targetCtx) return;
+
+      try {
+        const src = targetCtx.createMediaStreamSource(stream);
+        const scriptProc = targetCtx.createScriptProcessor(2048, 1, 1);
+        const silentSink = targetCtx.createGain();
+        silentSink.gain.value = 0;
+
+        scriptProc.onaudioprocess = (ev) => {
+          const code = roomCodeRef.current;
+          if (!code || !micActiveRef.current) return;
+          const selfId = myIdRef.current;
+          const scopedPeerId = directPeerIdRef.current;
+          const fallbackTargets = participantsRef.current
+            .filter((p) => {
+              if (p.id === selfId || !p.connected) return false;
+              if (scopedPeerId && p.id !== scopedPeerId) return false;
+              return !isPcConnected(peersRef.current.get(p.id));
+            })
+            .map((p) => p.id);
+
+          if (fallbackTargets.length === 0) return;
+
+          const inputData = ev.inputBuffer.getChannelData(0);
+          let peak = 0;
+          for (let i = 0; i < inputData.length; i += 4) {
+            const abs = Math.abs(inputData[i]);
+            if (abs > peak) peak = abs;
+          }
+          if (peak === 0) return;
+
+          const pcmBase64 = downsampleToInt16Base64(inputData, targetCtx.sampleRate, 16000);
+          sendWsRef.current({
+            type: 'class:audio_pcm',
+            roomCode: code,
+            targetIds: fallbackTargets,
+            sampleRate: 16000,
+            pcmBase64,
+          });
+        };
+
+        src.connect(scriptProc);
+        scriptProc.connect(silentSink);
+        silentSink.connect(targetCtx.destination);
+
+        let cleaned = false;
+        wsPcmSenderCleanupRef.current = () => {
+          if (cleaned) return;
+          cleaned = true;
+          scriptProc.onaudioprocess = null;
+          try {
+            src.disconnect();
+          } catch {
+            // ignore
+          }
+          try {
+            scriptProc.disconnect();
+          } catch {
+            // ignore
+          }
+          try {
+            silentSink.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        // Ignore if ScriptProcessorNode unavailable
+      }
+    },
+    [ensureAudioMixer, stopWsPcmSender]
+  );
+
   const silenceLocalSenders = useCallback(() => {
+    if (micWatchdogTimerRef.current !== null) {
+      window.clearTimeout(micWatchdogTimerRef.current);
+      micWatchdogTimerRef.current = null;
+    }
+    stopWsPcmSender();
     attachLocalStreamToRecorder(null);
+    if (localProcessorRef.current) {
+      localProcessorRef.current.cleanup();
+      localProcessorRef.current = null;
+    }
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
+    }
+    if (localRawStreamRef.current) {
+      localRawStreamRef.current.getTracks().forEach((t) => t.stop());
+      localRawStreamRef.current = null;
     }
     peersRef.current.forEach((pc) => {
       pc.getSenders().forEach((sender) => {
@@ -950,68 +1264,116 @@ export const useClassroomAudio = ({
         }
       });
     });
-  }, [attachLocalStreamToRecorder]);
+  }, [attachLocalStreamToRecorder, stopWsPcmSender]);
 
   const acquireMicStream = useCallback(async (): Promise<MediaStream> => {
-    try {
-      return await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-    } catch (err) {
-      const name = (err as { name?: string } | null)?.name || '';
-      if (
-        name === 'NotAllowedError' ||
-        name === 'PermissionDeniedError' ||
-        name === 'SecurityError' ||
-        name === 'NotFoundError' ||
-        name === 'DevicesNotFoundError'
-      ) {
-        throw err;
-      }
-      return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    }
+    return acquirePodcastMicrophone();
   }, []);
 
   const toggleMic = useCallback(async () => {
     const code = roomCodeRef.current;
-    if (!code) return;
+    if (!code || togglingMicRef.current) return;
+    togglingMicRef.current = true;
     setMicError(null);
-    void unlockPlayback();
-
-    if (micActiveRef.current) {
-      silenceLocalSenders();
-      setMicActive(false);
-      sendWsRef.current({ type: 'class:set_audio_state', roomCode: code, micActive: false });
-      return;
-    }
-
-    if (!canSpeak) {
-      setMicError('Le professeur doit t’autoriser la parole avant d’activer le micro.');
-      return;
-    }
-
-    if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === 'undefined') {
-      setMicError('L’audio en direct n’est pas pris en charge par ce navigateur.');
-      return;
-    }
 
     try {
-      const stream = await acquireMicStream();
-
-      if (!roomCodeRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
+      if (micActiveRef.current) {
+        silenceLocalSenders();
+        setMicActive(false);
+        sendWsRef.current({ type: 'class:set_audio_state', roomCode: code, micActive: false });
         return;
       }
 
-      localStreamRef.current = stream;
-      attachLocalStreamToRecorder(stream);
+      if (!canSpeak) {
+        setMicError('Le professeur doit t’autoriser la parole avant d’activer le micro.');
+        return;
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === 'undefined') {
+        setMicError('L’audio en direct n’est pas pris en charge par ce navigateur.');
+        return;
+      }
+
+      // Synchronously create & resume AudioContext inside user click gesture BEFORE any await
+      const preMixer = ensureAudioMixer();
+      if (preMixer && preMixer.ctx.state === 'suspended') {
+        void preMixer.ctx.resume().catch(() => {});
+      }
+      void unlockPlayback();
+      const icePromise = ensureIceServersReady();
+
+      if (localProcessorRef.current) {
+        localProcessorRef.current.cleanup();
+        localProcessorRef.current = null;
+      }
+      if (localRawStreamRef.current) {
+        localRawStreamRef.current.getTracks().forEach((t) => t.stop());
+        localRawStreamRef.current = null;
+      }
+
+      const rawStream = await acquireMicStream();
+      await Promise.race([
+        icePromise,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+      ]);
+
+      if (!roomCodeRef.current) {
+        rawStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      localRawStreamRef.current = rawStream;
+      const processor = createPodcastAudioProcessor(rawStream, {
+        audioContext: preMixer?.ctx,
+      });
+      localProcessorRef.current = processor;
+
+      if (processor.audioContext && processor.audioContext.state === 'suspended') {
+        await processor.audioContext.resume().catch(() => {});
+      }
+
+      const processedTrack = processor.outputTrack;
+      const canUseProcessed =
+        !processor.usingRawFallback &&
+        Boolean(processedTrack) &&
+        processedTrack?.readyState === 'live' &&
+        processor.audioContext?.state === 'running';
+
+      const initialStream = canUseProcessed ? processor.outputStream : rawStream;
+      localStreamRef.current = initialStream;
+      attachLocalStreamToRecorder(initialStream);
+      startWsPcmSender(initialStream, processor.audioContext ?? preMixer?.ctx);
       setMicActive(true);
       sendWsRef.current({ type: 'class:set_audio_state', roomCode: code, micActive: true });
+
+      // 600ms watchdog: if Web Audio graph became suspended or silent, seamlessly switch senders to rawStream
+      if (canUseProcessed) {
+        if (micWatchdogTimerRef.current !== null) {
+          window.clearTimeout(micWatchdogTimerRef.current);
+        }
+        micWatchdogTimerRef.current = window.setTimeout(() => {
+          micWatchdogTimerRef.current = null;
+          if (!micActiveRef.current || localStreamRef.current !== processor.outputStream) return;
+          const pTrack = processor.outputStream.getAudioTracks()[0];
+          const rawTrack = rawStream.getAudioTracks()[0];
+          if (
+            rawTrack &&
+            rawTrack.readyState === 'live' &&
+            (processor.audioContext?.state !== 'running' || !pTrack || pTrack.readyState !== 'live')
+          ) {
+            localStreamRef.current = rawStream;
+            attachLocalStreamToRecorder(rawStream);
+            startWsPcmSender(rawStream, preMixer?.ctx);
+            peersRef.current.forEach((pc) => {
+              pc.getSenders().forEach((sender) => {
+                if (sender.track && sender.track.kind === 'audio') {
+                  sender.replaceTrack(rawTrack).catch(() => {});
+                }
+              });
+            });
+          }
+        }, 600);
+      }
 
       const currentParticipants = participantsRef.current;
       const currentMyId = myIdRef.current;
@@ -1024,23 +1386,29 @@ export const useClassroomAudio = ({
               p.connected &&
               (!scopedPeerId || p.id === scopedPeerId)
           )
-          .map((p) => attachLocalTrackToPeer(p.id, stream, true))
+          .map((p) => attachLocalTrackToPeer(p.id, initialStream, true))
       );
     } catch (err) {
       setMicError(getMicFailureMessage(err));
+    } finally {
+      togglingMicRef.current = false;
     }
   }, [
     acquireMicStream,
     attachLocalStreamToRecorder,
     attachLocalTrackToPeer,
     canSpeak,
+    ensureAudioMixer,
+    ensureIceServersReady,
     silenceLocalSenders,
+    startWsPcmSender,
     unlockPlayback,
   ]);
 
-  const resetAudioPeers = useCallback(() => {
+  const resetAudioPeers = useCallback(async () => {
     if (!roomCodeRef.current) return;
     void unlockPlayback();
+    await fetchIceServers(true);
     Array.from(peersRef.current.keys()).forEach((peerId) => closePeer(peerId));
 
     const currentParticipants = participantsRef.current;
@@ -1063,7 +1431,21 @@ export const useClassroomAudio = ({
           sendSignal(p.id, { kind: 'request_offer' });
         });
     }
-  }, [attachLocalTrackToPeer, closePeer, sendSignal, unlockPlayback]);
+  }, [attachLocalTrackToPeer, closePeer, fetchIceServers, sendSignal, unlockPlayback]);
+
+  // Fetch & periodically refresh short-lived Cloudflare TURN credentials whenever a classroom is active
+  useEffect(() => {
+    if (!roomCode) {
+      iceFetchedForRoomRef.current = null;
+      iceReadyPromiseRef.current = null;
+      return;
+    }
+    void fetchIceServers(true);
+    const refreshTimer = window.setInterval(() => {
+      void fetchIceServers(true);
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(refreshTimer);
+  }, [fetchIceServers, roomCode]);
 
   // Global first-gesture unlock so iOS/Android Safari/Chrome never stay blocked on autoplay
   useEffect(() => {
@@ -1259,11 +1641,11 @@ export const useClassroomAudio = ({
     syncRemoteAudioFromReceivers,
   ]);
 
-  // Live per-peer incoming voice activity meter via Web Audio AnalyserNode
+  // Live per-peer incoming voice activity meter via Web Audio AnalyserNode + WS PCM fallback
   useEffect(() => {
     if (!roomCode) return;
     const interval = window.setInterval(() => {
-      if (speakerMutedRef.current || remoteTracksRef.current.size === 0) {
+      if (speakerMutedRef.current) {
         setSpeakingPeerIds((prev) => (prev.length === 0 ? prev : []));
         return;
       }
@@ -1311,16 +1693,16 @@ export const useClassroomAudio = ({
     }
   }, [canSpeak, micActive, silenceLocalSenders]);
 
-  // Keep mute state synced on Web Audio masterGain and fallback <audio> elements
+  // Keep mute state synced on native <audio> elements and WS PCM speakerOutputGain
   useEffect(() => {
-    if (masterGainRef.current) {
-      masterGainRef.current.gain.value = speakerMuted ? 0 : 1;
-    }
     remoteTracksRef.current.forEach((entry) => {
       if (entry.audioEl) {
-        entry.audioEl.muted = entry.sourceNode ? true : speakerMuted;
+        entry.audioEl.muted = speakerMuted;
       }
     });
+    if (speakerOutputGainRef.current) {
+      speakerOutputGainRef.current.gain.value = speakerMuted ? 0 : 1;
+    }
     if (speakerMuted) {
       setPlaybackBlocked(false);
     } else {
@@ -1359,6 +1741,9 @@ export const useClassroomAudio = ({
   const handleIncomingSignal = useCallback(
     async (fromId: string, signal: RtcSignalPayload) => {
       if (!roomCodeRef.current) return;
+      if (signal.kind === 'offer' || signal.kind === 'request_offer') {
+        await ensureIceServersReady();
+      }
       const isPolite = myIdRef.current < fromId;
 
       try {
@@ -1500,6 +1885,7 @@ export const useClassroomAudio = ({
     [
       attachLocalTrackToPeer,
       closePeer,
+      ensureIceServersReady,
       flushPendingIce,
       getOrCreatePeer,
       negotiateWithPeer,
@@ -1507,6 +1893,71 @@ export const useClassroomAudio = ({
       syncRemoteAudioFromReceivers,
     ]
   );
+
+  const handleIncomingAudioPcm = useCallback(
+    (fromId: string, sampleRate: number, pcmBase64: string) => {
+      if (!roomCodeRef.current || fromId === myIdRef.current) return;
+      const pc = peersRef.current.get(fromId);
+      // Skip WS PCM playback whenever a live unmuted WebRTC audio track is already active for this peer
+      if (hasLiveRemoteAudio(fromId, pc)) return;
+
+      const decoded = decodeInt16Base64ToFloat32(pcmBase64);
+      if (!decoded || decoded.samples.length === 0) return;
+
+      const nowMs = Date.now();
+      const prevUntil = wsReceivingUntilRef.current.get(fromId) ?? 0;
+      wsReceivingUntilRef.current.set(fromId, nowMs + 1800);
+      if (prevUntil <= nowMs) {
+        refreshReceivingPeers();
+      }
+      if (decoded.peak > 0.02) {
+        speakingHoldUntilRef.current.set(fromId, nowMs + 480);
+      }
+
+      if (speakerMutedRef.current) return;
+      const mixer = ensureAudioMixer();
+      if (!mixer) return;
+
+      if (mixer.ctx.state === 'suspended') {
+        void mixer.ctx.resume().catch(() => {});
+        setPlaybackBlocked(true);
+        return;
+      }
+
+      const safeRate =
+        Number.isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 48000
+          ? sampleRate
+          : 16000;
+      try {
+        const buffer = mixer.ctx.createBuffer(1, decoded.samples.length, safeRate);
+        buffer.copyToChannel(decoded.samples, 0);
+        const src = mixer.ctx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(mixer.remoteMixBus);
+        src.connect(mixer.speakerOutputGain);
+
+        const nowCtx = mixer.ctx.currentTime;
+        let startAt = wsNextPlayTimeRef.current.get(fromId) ?? nowCtx + 0.04;
+        if (startAt < nowCtx + 0.015) {
+          startAt = nowCtx + 0.035;
+        } else if (startAt > nowCtx + 0.35) {
+          startAt = nowCtx + 0.05;
+        }
+        wsNextPlayTimeRef.current.set(fromId, startAt + buffer.duration);
+        src.start(startAt);
+      } catch {
+        // Ignore transient AudioBuffer scheduling error
+      }
+    },
+    [ensureAudioMixer, hasLiveRemoteAudio, refreshReceivingPeers]
+  );
+
+  const toggleForceTurnRelay = useCallback(() => {
+    const next = !forceTurnRelayRef.current;
+    forceTurnRelayRef.current = next;
+    setForceTurnRelay(next);
+    void resetAudioPeers();
+  }, [resetAudioPeers]);
 
   return {
     micActive,
@@ -1519,11 +1970,15 @@ export const useClassroomAudio = ({
     connectedPeerIds,
     receivingAudioPeerIds,
     speakingPeerIds,
+    turnProvider,
+    forceTurnRelay,
+    toggleForceTurnRelay,
     toggleMic,
     resetAudioPeers,
     getMixedRecordingStream,
     releaseMixedRecordingStream,
     handleIncomingSignal,
+    handleIncomingAudioPcm,
     handlePeerReset,
     stopAllAudio,
   };

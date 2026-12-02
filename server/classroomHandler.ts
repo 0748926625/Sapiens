@@ -4,15 +4,19 @@ import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { Request, Response } from 'express';
 import type { WebSocket } from 'ws';
-import { verifyAuthToken } from './authStore.ts';
+import { upsertTrainingSessionFromRoom, verifyAuthToken } from './authStore.ts';
 import type {
+  BoardDrawingPoint,
+  BoardDrawingStroke,
   BoardExercise,
+  BoardLatexBlock,
+  BoardPage,
+  BoardVideoState,
   BoardVisibility,
   ClassroomGroup,
   ClassroomMessage,
   ClassroomParticipant,
   ClassroomPresenceCheck,
-  ClassroomQuiz,
   ClassroomRole,
   ClassroomState,
   ClassroomTimer,
@@ -21,9 +25,6 @@ import type {
   GroupColor,
   MessageVisibility,
   OpenClassroomSummary,
-  QuizAttempt,
-  QuizQuestion,
-  QuizQuestionType,
   RtcSignalPayload,
   ScreenStatus,
   StudentSubmission,
@@ -42,15 +43,14 @@ interface InternalClassroom {
   teacherToken: string;
   teacherPin: string;
   allowStudentRecording: boolean;
+  freeMic: boolean;
   presenceCheck: ClassroomPresenceCheck | null;
   groups: ClassroomGroup[];
   exercise: BoardExercise | null;
   groupExercises: Record<string, BoardExercise>;
   privateExercises: Record<string, BoardExercise>;
-  quiz: ClassroomQuiz | null;
-  groupQuizzes: Record<string, ClassroomQuiz>;
-  privateQuizzes: Record<string, ClassroomQuiz>;
-  quizAttempts: QuizAttempt[];
+  boardLatexBlocks: BoardLatexBlock[];
+  boardVideo: BoardVideoState | null;
   timer: ClassroomTimer;
   participants: ClassroomParticipant[];
   submissions: StudentSubmission[];
@@ -90,6 +90,156 @@ const SAFE_AUDIO_RE =
   /^data:audio\/(?:webm|mp4|aac|ogg|mpeg|wav)(?:;[a-z0-9=._-]+)*;base64,[A-Za-z0-9+/=]+$/i;
 const COOKIE_NAME = 'calc_class_sess';
 const SNAPSHOT_PATH = path.resolve('/tmp/calcul-litteral-classrooms.json');
+const VIDEO_STORAGE_DIR = path.resolve('/tmp/calcul-litteral-videos');
+
+try {
+  fs.mkdirSync(VIDEO_STORAGE_DIR, { recursive: true });
+} catch {
+  // Ignore directory creation failure
+}
+
+export interface StoredClassroomVideo {
+  roomCode: string;
+  videoId: string;
+  filePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+const uploadedVideos = new Map<string, StoredClassroomVideo>();
+
+const videoMapKey = (roomCode: string, videoId: string) =>
+  `${roomCode.trim().toUpperCase()}:${videoId.trim()}`;
+
+export const cleanupClassroomVideos = (roomCode: string) => {
+  const prefix = `${roomCode.trim().toUpperCase()}:`;
+  for (const [k, entry] of uploadedVideos.entries()) {
+    if (k.startsWith(prefix)) {
+      uploadedVideos.delete(k);
+      try {
+        if (fs.existsSync(entry.filePath)) fs.unlinkSync(entry.filePath);
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+};
+
+export const registerUploadedClassroomVideo = (
+  roomCode: string,
+  videoId: string,
+  filePath: string,
+  mimeType: string,
+  sizeBytes: number
+): StoredClassroomVideo => {
+  const cleanCode = roomCode.trim().toUpperCase();
+  // Remove previous uploaded videos in this room to keep disk usage bounded
+  cleanupClassroomVideos(cleanCode);
+  const rec: StoredClassroomVideo = {
+    roomCode: cleanCode,
+    videoId,
+    filePath,
+    mimeType,
+    sizeBytes,
+    createdAt: Date.now(),
+  };
+  uploadedVideos.set(videoMapKey(cleanCode, videoId), rec);
+  return rec;
+};
+
+export const getUploadedClassroomVideo = (
+  roomCode: string,
+  videoId: string
+): StoredClassroomVideo | null => {
+  if (!roomCode || !videoId) return null;
+  const entry = uploadedVideos.get(videoMapKey(roomCode, videoId));
+  if (!entry) return null;
+  if (!fs.existsSync(entry.filePath)) {
+    uploadedVideos.delete(videoMapKey(roomCode, videoId));
+    return null;
+  }
+  return entry;
+};
+
+export const getVideoStorageDir = (): string => VIDEO_STORAGE_DIR;
+
+export const isAuthorizedTeacherMediaRequest = (
+  req: Request,
+  roomCode: string
+): boolean => {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const room = classrooms.get(cleanCode);
+  if (!room) return false;
+  const headerToken = req.headers['x-teacher-media-token'];
+  if (typeof headerToken === 'string' && safeTokenEqual(headerToken.trim(), room.teacherToken)) {
+    return true;
+  }
+  const session = extractVerifiedSessionFromReq(req);
+  if (
+    session &&
+    session.role === 'teacher' &&
+    session.roomCode === cleanCode &&
+    safeTokenEqual(session.teacherToken, room.teacherToken)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+export const isVideoStreamAuthorizedForRequest = (
+  req: Request,
+  roomCode: string
+): boolean => {
+  const cleanCode = roomCode.trim().toUpperCase();
+  const room = classrooms.get(cleanCode);
+  if (!room) return false;
+  const headerToken = req.headers['x-teacher-media-token'];
+  if (typeof headerToken === 'string' && safeTokenEqual(headerToken.trim(), room.teacherToken)) {
+    return true;
+  }
+  const session = extractVerifiedSessionFromReq(req);
+  if (session && session.roomCode === cleanCode) return true;
+  const pid = typeof req.query?.pid === 'string' ? req.query.pid.trim() : '';
+  if (pid && room.participants.some((p) => p.id === pid)) {
+    return true;
+  }
+  return false;
+};
+
+const extractYoutubeIdFromUrl = (rawUrl: string): string | null => {
+  const trimmed = rawUrl.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host === 'youtube.com' || host === 'youtube-nocookie.com' || host === 'm.youtube.com') {
+      const vParam = parsed.searchParams.get('v') || '';
+      if (/^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if ((parts[0] === 'embed' || parts[0] === 'shorts' || parts[0] === 'live') && parts[1]) {
+        return /^[a-zA-Z0-9_-]{11}$/.test(parts[1]) ? parts[1] : null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const isSafeExternalVideoUrl = (rawUrl: string): string | null => {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.toString().slice(0, 600);
+  } catch {
+    return null;
+  }
+};
 
 const parseVoiceNotePayload = (
   rawAudio: unknown,
@@ -162,6 +312,64 @@ const verifySessionCookie = (rawToken: string | undefined): CookieSessionPayload
     return null;
   }
 };
+
+export interface RatingTicketPayload {
+  roomCode: string;
+  participantId: string;
+  studentName: string;
+  courseTitle: string;
+  teacherCodeId: string | null;
+  teacherName: string;
+  exp: number;
+}
+
+const signRatingTicket = (payload: RatingTicketPayload): string => {
+  const json = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_HMAC_SECRET).update(`rate:${json}`).digest('base64url');
+  return `${json}.${sig}`;
+};
+
+export const verifyRatingTicket = (rawToken: unknown): RatingTicketPayload | null => {
+  if (typeof rawToken !== 'string' || !rawToken.includes('.')) return null;
+  const [json, sig] = rawToken.split('.', 2);
+  if (!json || !sig) return null;
+  const expected = crypto
+    .createHmac('sha256', SESSION_HMAC_SECRET)
+    .update(`rate:${json}`)
+    .digest('base64url');
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(json, 'base64url').toString('utf8')) as RatingTicketPayload;
+    if (
+      !parsed ||
+      typeof parsed.roomCode !== 'string' ||
+      typeof parsed.participantId !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const issueRoomRatingTicketFor = (
+  room: InternalClassroom,
+  participantId: string,
+  studentName: string
+): string =>
+  signRatingTicket({
+    roomCode: room.code,
+    participantId,
+    studentName: studentName.trim().slice(0, 40) || 'Élève',
+    courseTitle: room.title || 'Séance de cours',
+    teacherCodeId: room.teacherCodeId ?? null,
+    teacherName: room.teacherName || 'Professeur',
+    exp: Date.now() + 48 * 60 * 60 * 1000,
+  });
 
 export const parseCookiesFromHeader = (cookieHeader: string | undefined): Record<string, string> => {
   const out: Record<string, string> = {};
@@ -320,15 +528,13 @@ const scheduleSnapshotSave = () => {
         teacherToken: r.teacherToken,
         teacherPin: r.teacherPin,
         allowStudentRecording: r.allowStudentRecording,
+        freeMic: r.freeMic,
         presenceCheck: null,
         groups: r.groups,
         exercise: r.exercise,
         groupExercises: r.groupExercises,
         privateExercises: r.privateExercises,
-        quiz: r.quiz,
-        groupQuizzes: r.groupQuizzes,
-        privateQuizzes: r.privateQuizzes,
-        quizAttempts: r.quizAttempts,
+        boardLatexBlocks: r.boardLatexBlocks,
         timer: r.timer,
         participants: r.participants.map((p) => ({ ...p, connected: false, micActive: false })),
         submissions: r.submissions,
@@ -366,14 +572,33 @@ try {
         createdAt: item.createdAt ?? item.lastActivityAt ?? Date.now(),
         teacherCodeId: item.teacherCodeId ?? null,
         allowStudentRecording: item.allowStudentRecording !== false,
+        freeMic: Boolean(item.freeMic),
         presenceCheck: null,
         groups: Array.isArray(item.groups) ? item.groups : [],
         groupExercises: item.groupExercises ?? {},
         privateExercises: item.privateExercises ?? {},
-        quiz: item.quiz ?? null,
-        groupQuizzes: item.groupQuizzes ?? {},
-        privateQuizzes: item.privateQuizzes ?? {},
-        quizAttempts: Array.isArray(item.quizAttempts) ? item.quizAttempts : [],
+        boardLatexBlocks: Array.isArray((item as { boardLatexBlocks?: unknown }).boardLatexBlocks)
+          ? ((item as { boardLatexBlocks: unknown[] }).boardLatexBlocks
+              .filter(
+                (b): b is BoardLatexBlock =>
+                  Boolean(b) &&
+                  typeof b === 'object' &&
+                  typeof (b as BoardLatexBlock).id === 'string' &&
+                  typeof (b as BoardLatexBlock).latex === 'string'
+              )
+              .slice(-40)
+              .map((b) => ({
+                id: b.id.slice(0, 64),
+                latex: b.latex.slice(0, 4000),
+                updatedAt: typeof b.updatedAt === 'number' ? b.updatedAt : Date.now(),
+                drawings: sanitizeBoardDrawings((b as { drawings?: unknown }).drawings),
+              })))
+          : [],
+        boardVideo:
+          (item as { boardVideo?: BoardVideoState | null }).boardVideo &&
+          (item as { boardVideo?: BoardVideoState | null }).boardVideo?.kind !== 'camera'
+            ? (item as { boardVideo?: BoardVideoState | null }).boardVideo ?? null
+            : null,
         timer: item.timer ?? {
           durationSec: 180,
           remainingSec: 180,
@@ -415,6 +640,56 @@ const validateSafeImageDataUrl = (raw: unknown): string | null => {
   if (raw.length === 0 || raw.length > MAX_IMAGE_DATA_URL_LENGTH) return null;
   if (!SAFE_IMAGE_RE.test(raw)) return null;
   return raw;
+};
+
+const sanitizeBoardDrawings = (raw: unknown): BoardDrawingStroke[] => {
+  if (!Array.isArray(raw)) return [];
+  const clampPct = (v: unknown): number => {
+    const n = typeof v === 'number' ? v : Number(v);
+    if (!Number.isFinite(n)) return 50;
+    return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
+  };
+  const out: BoardDrawingStroke[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (!Array.isArray(obj.points) || obj.points.length === 0) continue;
+    const points: BoardDrawingPoint[] = [];
+    for (const pt of obj.points) {
+      if (!pt || typeof pt !== 'object') continue;
+      const pObj = pt as Record<string, unknown>;
+      points.push({
+        x: clampPct(pObj.x),
+        y: clampPct(pObj.y),
+      });
+      if (points.length >= 400) break;
+    }
+    if (points.length === 0) continue;
+    const color =
+      typeof obj.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.color)
+        ? obj.color
+        : '#38BDF8';
+    const rawWidth = typeof obj.width === 'number' ? obj.width : Number(obj.width);
+    const width = Number.isFinite(rawWidth)
+      ? Math.max(1.5, Math.min(8, Math.round(rawWidth * 10) / 10))
+      : 3;
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : `dr-${Date.now().toString(36)}-${out.length}`;
+    const kindRaw = typeof obj.kind === 'string' ? obj.kind : '';
+    const kind: BoardDrawingStroke['kind'] =
+      kindRaw === 'line' ||
+      kindRaw === 'arrow' ||
+      kindRaw === 'rect' ||
+      kindRaw === 'circle' ||
+      kindRaw === 'triangle'
+        ? kindRaw
+        : undefined;
+    out.push(kind ? { id, kind, points, color, width } : { id, points, color, width });
+    if (out.length >= 60) break;
+  }
+  return out;
 };
 
 const safeTokenEqual = (provided: unknown, expected: string): boolean => {
@@ -483,75 +758,19 @@ const serializeClassRoomFor = (
   const recipient = room.participants.find((p) => p.id === recipientId);
   const recipientGroupId = recipient?.groupId ?? null;
 
-  const sanitizeQuizForRecipient = (q: ClassroomQuiz | null | undefined): ClassroomQuiz | null => {
-    if (!q) return null;
-    if (isTeacher) return q;
-    const hasSubmitted = room.quizAttempts.some(
-      (a) => a.quizId === q.id && a.studentId === recipientId
-    );
-    const showKey = q.status === 'revealed' || (q.immediateFeedback && hasSubmitted);
-    return {
-      ...q,
-      questions: q.questions.map((question) => ({
-        id: question.id,
-        type: question.type,
-        prompt: question.prompt,
-        options: question.options,
-        points: question.points,
-        ...(showKey
-          ? {
-              correctIndices: question.correctIndices,
-              explanation: question.explanation,
-            }
-          : {}),
-      })),
-    };
-  };
-
-  const publicQuiz = sanitizeQuizForRecipient(room.quiz);
-  const studentGroupQuiz =
-    isTeacher || !recipientGroupId
-      ? null
-      : sanitizeQuizForRecipient(room.groupQuizzes[recipientGroupId] ?? null);
-  const studentPrivateQuiz = isTeacher
-    ? null
-    : sanitizeQuizForRecipient(room.privateQuizzes[recipientId] ?? null);
-
-  const visibleAttempts = isTeacher
-    ? room.quizAttempts
-    : room.quizAttempts.filter((a) => {
-        if (a.studentId !== recipientId) return false;
-        const targetQuiz =
-          (publicQuiz && publicQuiz.id === a.quizId ? publicQuiz : null) ||
-          (studentGroupQuiz && studentGroupQuiz.id === a.quizId ? studentGroupQuiz : null) ||
-          (studentPrivateQuiz && studentPrivateQuiz.id === a.quizId ? studentPrivateQuiz : null);
-        if (!targetQuiz) return false;
-        return true;
-      }).map((a) => {
-        const targetQuiz =
-          (publicQuiz && publicQuiz.id === a.quizId ? publicQuiz : null) ||
-          (studentGroupQuiz && studentGroupQuiz.id === a.quizId ? studentGroupQuiz : null) ||
-          (studentPrivateQuiz && studentPrivateQuiz.id === a.quizId ? studentPrivateQuiz : null);
-        const showKey =
-          targetQuiz?.status === 'revealed' || Boolean(targetQuiz?.immediateFeedback);
-        if (showKey) return a;
-        return {
-          ...a,
-          questionResults: undefined,
-        };
-      });
-
   return {
     code: room.code,
     title: room.title,
     isOpen: room.isOpen,
     scheduledStartAt: room.scheduledStartAt ?? null,
     plannedDurationMin: room.plannedDurationMin ?? null,
+    createdAt: room.createdAt,
     teacherId: room.teacherId,
     teacherName: room.teacherName,
     teacherCodeId: room.teacherCodeId ?? null,
     teacherPin: isTeacher ? room.teacherPin : undefined,
     allowStudentRecording: room.allowStudentRecording,
+    freeMic: room.freeMic,
     presenceCheck: room.presenceCheck,
     groups: room.groups,
     exercise: room.exercise,
@@ -560,12 +779,8 @@ const serializeClassRoomFor = (
     groupExercises: isTeacher ? room.groupExercises : {},
     privateExercise: isTeacher ? null : room.privateExercises[recipientId] ?? null,
     privateExercises: isTeacher ? room.privateExercises : {},
-    quiz: publicQuiz,
-    groupQuiz: studentGroupQuiz,
-    groupQuizzes: isTeacher ? room.groupQuizzes : {},
-    privateQuiz: studentPrivateQuiz,
-    privateQuizzes: isTeacher ? room.privateQuizzes : {},
-    quizAttempts: visibleAttempts,
+    boardLatexBlocks: room.boardLatexBlocks,
+    boardVideo: room.boardVideo,
     timer,
     participants,
     submissions,
@@ -573,6 +788,28 @@ const serializeClassRoomFor = (
     totalPhotoBytes,
     totalPhotoCount,
   };
+};
+
+const syncRoomToTrainingHistory = (
+  room: InternalClassroom,
+  status: 'live' | 'completed' = 'live',
+  endedAt?: number
+) => {
+  upsertTrainingSessionFromRoom({
+    roomCode: room.code,
+    courseTitle: room.title,
+    teacherName: room.teacherName,
+    teacherCodeId: room.teacherCodeId ?? null,
+    isOpen: room.isOpen,
+    startedAt: room.createdAt,
+    endedAt: endedAt ?? null,
+    status,
+    plannedDurationMin: room.plannedDurationMin ?? null,
+    groups: room.groups,
+    participants: room.participants,
+    submissions: room.submissions,
+    messages: room.messages,
+  });
 };
 
 const broadcastClassRoom = (
@@ -585,6 +822,7 @@ const broadcastClassRoom = (
   } = {}
 ) => {
   scheduleSnapshotSave();
+  syncRoomToTrainingHistory(room, 'live');
   room.sockets.forEach((ws, recipientId) => {
     const isTeacher = recipientId === room.teacherId;
     const recipient = room.participants.find((p) => p.id === recipientId);
@@ -658,6 +896,18 @@ const issueClaimTicket = (
 
 export const isClassRoomCodeTaken = (code: string): boolean => classrooms.has(code);
 
+export const isActiveClassroomParticipant = (
+  roomCode: string,
+  participantId: string
+): boolean => {
+  if (!roomCode || !participantId) return false;
+  const room = classrooms.get(roomCode.trim().toUpperCase());
+  if (!room) return false;
+  return room.participants.some((p) => p.id === participantId.trim());
+};
+
+export const isSafeClassroomRequestOrigin = (req: Request): boolean => isOriginSafe(req);
+
 export const getClassRoomCount = (): number => classrooms.size;
 
 const broadcastRtcReset = (room: InternalClassroom, participantId: string) => {
@@ -683,6 +933,8 @@ setInterval(() => {
   classrooms.forEach((room, code) => {
     const anchor = Math.max(room.lastActivityAt, room.scheduledStartAt ?? 0);
     if (anchor < cutoff) {
+      syncRoomToTrainingHistory(room, 'completed', room.lastActivityAt || now);
+      cleanupClassroomVideos(code);
       classrooms.delete(code);
       deleted = true;
     }
@@ -751,6 +1003,10 @@ export const handleClassDisconnect = (ws: WebSocket, binding: SocketClassBinding
     if (participant) {
       participant.connected = false;
       participant.micActive = false;
+      participant.lastSeenAt = Date.now();
+      if (binding.participantId === room.teacherId && room.boardVideo?.kind === 'camera') {
+        room.boardVideo = null;
+      }
       // IMPORTANT: Never delete the classroom on disconnect; only explicit class:close stops it
       broadcastClassRoom(room);
       if (room.isOpen) broadcastOpenClassrooms();
@@ -831,15 +1087,14 @@ export const handleClassroomMessage = (
       teacherToken,
       teacherPin,
       allowStudentRecording: true,
+      freeMic: false,
       presenceCheck: null,
       groups: [],
       exercise: null,
       groupExercises: {},
       privateExercises: {},
-      quiz: null,
-      groupQuizzes: {},
-      privateQuizzes: {},
-      quizAttempts: [],
+      boardLatexBlocks: [],
+      boardVideo: null,
       timer: {
         durationSec: 180,
         remainingSec: 180,
@@ -866,6 +1121,7 @@ export const handleClassroomMessage = (
       participantId,
       role: 'teacher',
       claimTicket,
+      teacherMediaToken: teacherToken,
     });
     broadcastClassRoom(room);
     if (room.isOpen) broadcastOpenClassrooms();
@@ -925,6 +1181,7 @@ export const handleClassroomMessage = (
       participantId: room.teacherId,
       role: 'teacher',
       claimTicket,
+      teacherMediaToken: room.teacherToken,
     });
     broadcastRtcReset(room, room.teacherId);
     broadcastClassRoom(room);
@@ -1014,6 +1271,15 @@ export const handleClassroomMessage = (
         roomCode,
         participantId: effectiveId,
         role: existing.role,
+        ...(wantsTeacher ? { teacherMediaToken: room.teacherToken } : {}),
+        ...(existing.role === 'student'
+          ? {
+              ratingTicket: issueRoomRatingTicketFor(room, effectiveId, existing.name),
+              courseTitle: room.title,
+              teacherName: room.teacherName,
+              teacherCodeId: room.teacherCodeId ?? null,
+            }
+          : {}),
       });
       broadcastRtcReset(room, effectiveId);
       broadcastClassRoom(room);
@@ -1046,7 +1312,7 @@ export const handleClassroomMessage = (
       handQuestion: '',
       handRaisedAt: null,
       micActive: false,
-      canSpeak: false,
+      canSpeak: room.freeMic,
       joinedAt: Date.now(),
       screenStatus: 'active',
       screenChangedAt: Date.now(),
@@ -1061,12 +1327,17 @@ export const handleClassroomMessage = (
     binding.isTeacherVerified = false;
 
     const claimTicket = issueClaimTicket(roomCode, participantId, 'student');
+    const ratingTicket = issueRoomRatingTicketFor(room, participantId, name);
     sendClassMsg(ws, {
       type: 'class:joined',
       roomCode,
       participantId,
       role: 'student',
       claimTicket,
+      ratingTicket,
+      courseTitle: room.title,
+      teacherName: room.teacherName,
+      teacherCodeId: room.teacherCodeId ?? null,
     });
     broadcastClassRoom(room, {
       teacherToast: { message: `${name} a rejoint la classe.`, tone: 'info' },
@@ -1099,12 +1370,23 @@ export const handleClassroomMessage = (
       return true;
     }
     const wasOpen = room.isOpen;
-    room.sockets.forEach((clientWs) => {
+    room.sockets.forEach((clientWs, pid) => {
+      const p = room.participants.find((item) => item.id === pid);
+      const isStudentClient = Boolean(p && p.role === 'student');
       sendClassMsg(clientWs, {
         type: 'class:closed',
         message: 'Le professeur a clôturé la séance de classe.',
+        roomCode: room.code,
+        courseTitle: room.title,
+        teacherName: room.teacherName,
+        teacherCodeId: room.teacherCodeId ?? null,
+        ...(isStudentClient && p
+          ? { ratingTicket: issueRoomRatingTicketFor(room, pid, p.name) }
+          : {}),
       });
     });
+    syncRoomToTrainingHistory(room, 'completed', Date.now());
+    cleanupClassroomVideos(roomCode);
     classrooms.delete(roomCode);
     scheduleSnapshotSave();
     if (wasOpen) broadcastOpenClassrooms();
@@ -1275,14 +1557,79 @@ export const handleClassroomMessage = (
       });
       return true;
     }
+    const MAX_BOARD_PAGES = 15;
+    const append = Boolean(msg.append);
     const rawTitle = typeof msg.title === 'string' ? msg.title.trim() : '';
-    const title = rawTitle.slice(0, 120) || 'Exercice au tableau';
     const visibility: BoardVisibility =
       msg.visibility === 'private'
         ? 'private'
         : msg.visibility === 'group'
           ? 'group'
           : 'public';
+
+    const buildMergedExercise = (
+      existing: BoardExercise | null | undefined,
+      idPrefix: string,
+      extraFields: Partial<BoardExercise>
+    ): { ok: true; exercise: BoardExercise; pageNumber: number; wasAppended: boolean } | { ok: false; error: string } => {
+      const now = Date.now();
+      const pageId = `pg-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      if (append && existing) {
+        const prevPages: BoardPage[] =
+          Array.isArray(existing.pages) && existing.pages.length > 0
+            ? existing.pages
+            : [
+                {
+                  id: existing.id,
+                  title: existing.title,
+                  imageData: existing.imageData,
+                  postedAt: existing.postedAt,
+                },
+              ];
+        if (prevPages.length >= MAX_BOARD_PAGES) {
+          return {
+            ok: false,
+            error: `Limite de ${MAX_BOARD_PAGES} pages atteinte pour ce tableau.`,
+          };
+        }
+        const pageNum = prevPages.length + 1;
+        const pageTitle = rawTitle.slice(0, 120) || `Page ${pageNum}`;
+        const nextPages: BoardPage[] = [
+          ...prevPages,
+          { id: pageId, title: pageTitle, imageData, postedAt: now },
+        ];
+        const activeIdx = nextPages.length - 1;
+        return {
+          ok: true,
+          pageNumber: pageNum,
+          wasAppended: true,
+          exercise: {
+            ...existing,
+            ...extraFields,
+            title: pageTitle,
+            imageData,
+            postedAt: now,
+            pages: nextPages,
+            activePageIndex: activeIdx,
+          },
+        };
+      }
+      const title = rawTitle.slice(0, 120) || 'Exercice au tableau';
+      return {
+        ok: true,
+        pageNumber: 1,
+        wasAppended: false,
+        exercise: {
+          id: `${idPrefix}-${now.toString(36)}`,
+          title,
+          imageData,
+          postedAt: now,
+          pages: [{ id: pageId, title, imageData, postedAt: now }],
+          activePageIndex: 0,
+          ...extraFields,
+        },
+      };
+    };
 
     if (visibility === 'group') {
       const targetGroupId = typeof msg.targetGroupId === 'string' ? msg.targetGroupId : '';
@@ -1294,23 +1641,28 @@ export const handleClassroomMessage = (
         });
         return true;
       }
-      room.groupExercises[group.id] = {
-        id: `gex-${Date.now().toString(36)}`,
-        title,
-        imageData,
-        postedAt: Date.now(),
+      const merged = buildMergedExercise(room.groupExercises[group.id], 'gex', {
         visibility: 'group',
         targetGroupId: group.id,
         targetGroupName: group.name,
-      };
+      });
+      if (!merged.ok) {
+        sendClassMsg(ws, { type: 'class:error', message: merged.error });
+        return true;
+      }
+      room.groupExercises[group.id] = merged.exercise;
       broadcastClassRoom(room, {
         groupToast: {
           groupId: group.id,
-          message: `Nouvel exercice pour ton groupe « ${group.name} » : ${title}`,
+          message: merged.wasAppended
+            ? `Page ${merged.pageNumber} ajoutée au tableau « ${group.name} » : ${merged.exercise.title}`
+            : `Nouvel exercice pour ton groupe « ${group.name} » : ${merged.exercise.title}`,
           tone: 'info',
         },
         teacherToast: {
-          message: `Exercice publié pour le sous-groupe « ${group.name} ».`,
+          message: merged.wasAppended
+            ? `Page ${merged.pageNumber} ajoutée pour « ${group.name} ».`
+            : `Exercice publié pour le sous-groupe « ${group.name} ».`,
           tone: 'success',
         },
       });
@@ -1327,40 +1679,150 @@ export const handleClassroomMessage = (
         });
         return true;
       }
-      room.privateExercises[target.id] = {
-        id: `pex-${Date.now().toString(36)}`,
-        title,
-        imageData,
-        postedAt: Date.now(),
+      const merged = buildMergedExercise(room.privateExercises[target.id], 'pex', {
         visibility: 'private',
         targetStudentId: target.id,
         targetStudentName: target.name,
-      };
+      });
+      if (!merged.ok) {
+        sendClassMsg(ws, { type: 'class:error', message: merged.error });
+        return true;
+      }
+      room.privateExercises[target.id] = merged.exercise;
       broadcastClassRoom(room, {
         targetToast: {
           studentId: target.id,
-          message: `Nouvel exercice adapté sur ton tableau privé : ${title}`,
+          message: merged.wasAppended
+            ? `Page ${merged.pageNumber} ajoutée à ton tableau privé : ${merged.exercise.title}`
+            : `Nouvel exercice adapté sur ton tableau privé : ${merged.exercise.title}`,
           tone: 'info',
         },
         teacherToast: {
-          message: `Tableau privé envoyé à ${target.name}.`,
+          message: merged.wasAppended
+            ? `Page ${merged.pageNumber} ajoutée pour ${target.name}.`
+            : `Tableau privé envoyé à ${target.name}.`,
           tone: 'success',
         },
       });
       return true;
     }
 
-    room.exercise = {
-      id: `ex-${Date.now().toString(36)}`,
-      title,
-      imageData,
-      postedAt: Date.now(),
-      visibility: 'public',
-    };
+    const merged = buildMergedExercise(room.exercise, 'ex', { visibility: 'public' });
+    if (!merged.ok) {
+      sendClassMsg(ws, { type: 'class:error', message: merged.error });
+      return true;
+    }
+    room.exercise = merged.exercise;
 
     broadcastClassRoom(room, {
-      classToast: { message: `Nouvel exercice au tableau : ${title}`, tone: 'info' },
+      classToast: {
+        message: merged.wasAppended
+          ? `Page ${merged.pageNumber} ajoutée au tableau : ${merged.exercise.title}`
+          : `Nouvel exercice au tableau : ${merged.exercise.title}`,
+        tone: 'info',
+      },
     });
+    return true;
+  }
+
+  if (type === 'class:set_board_page') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    let targetEx: BoardExercise | null | undefined = room.exercise;
+    if (msg.visibility === 'group' && typeof msg.targetGroupId === 'string') {
+      targetEx = room.groupExercises[msg.targetGroupId];
+    } else if (msg.visibility === 'private' && typeof msg.targetStudentId === 'string') {
+      targetEx = room.privateExercises[msg.targetStudentId];
+    }
+    if (!targetEx) return true;
+
+    const pages: BoardPage[] =
+      Array.isArray(targetEx.pages) && targetEx.pages.length > 0
+        ? targetEx.pages
+        : [
+            {
+              id: targetEx.id,
+              title: targetEx.title,
+              imageData: targetEx.imageData,
+              postedAt: targetEx.postedAt,
+            },
+          ];
+    if (pages.length === 0) return true;
+
+    const requestedIdx =
+      typeof msg.pageIndex === 'number' && Number.isFinite(msg.pageIndex)
+        ? Math.max(0, Math.min(pages.length - 1, Math.round(msg.pageIndex)))
+        : 0;
+    const chosen = pages[requestedIdx];
+    targetEx.pages = pages;
+    targetEx.activePageIndex = requestedIdx;
+    targetEx.imageData = chosen.imageData;
+    targetEx.title = chosen.title;
+    broadcastClassRoom(room);
+    return true;
+  }
+
+  if (type === 'class:remove_board_page') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const vis =
+      msg.visibility === 'group' && typeof msg.targetGroupId === 'string'
+        ? 'group'
+        : msg.visibility === 'private' && typeof msg.targetStudentId === 'string'
+          ? 'private'
+          : 'public';
+    const targetGroupId = typeof msg.targetGroupId === 'string' ? msg.targetGroupId : '';
+    const targetStudentId = typeof msg.targetStudentId === 'string' ? msg.targetStudentId : '';
+
+    const targetEx =
+      vis === 'group'
+        ? room.groupExercises[targetGroupId]
+        : vis === 'private'
+          ? room.privateExercises[targetStudentId]
+          : room.exercise;
+    if (!targetEx) return true;
+
+    const pages: BoardPage[] =
+      Array.isArray(targetEx.pages) && targetEx.pages.length > 0
+        ? [...targetEx.pages]
+        : [
+            {
+              id: targetEx.id,
+              title: targetEx.title,
+              imageData: targetEx.imageData,
+              postedAt: targetEx.postedAt,
+            },
+          ];
+    const removeIdx =
+      typeof msg.pageIndex === 'number' && Number.isFinite(msg.pageIndex)
+        ? Math.max(0, Math.min(pages.length - 1, Math.round(msg.pageIndex)))
+        : typeof msg.pageId === 'string'
+          ? pages.findIndex((p) => p.id === msg.pageId)
+          : -1;
+    if (removeIdx < 0 || removeIdx >= pages.length) return true;
+
+    pages.splice(removeIdx, 1);
+    if (pages.length === 0) {
+      if (vis === 'group') delete room.groupExercises[targetGroupId];
+      else if (vis === 'private') delete room.privateExercises[targetStudentId];
+      else room.exercise = null;
+      broadcastClassRoom(room);
+      return true;
+    }
+
+    const currentActive =
+      typeof targetEx.activePageIndex === 'number' ? targetEx.activePageIndex : 0;
+    const nextActive = Math.max(0, Math.min(pages.length - 1, currentActive > removeIdx ? currentActive - 1 : currentActive));
+    const chosen = pages[nextActive];
+    targetEx.pages = pages;
+    targetEx.activePageIndex = nextActive;
+    targetEx.imageData = chosen.imageData;
+    targetEx.title = chosen.title;
+    broadcastClassRoom(room);
     return true;
   }
 
@@ -1454,7 +1916,8 @@ export const handleClassroomMessage = (
       room.privateExercises[sender.id] ||
       (sender.groupId ? room.groupExercises[sender.groupId] : null) ||
       room.exercise;
-    if (!activeExercise) {
+    const hasLatexBoard = Array.isArray(room.boardLatexBlocks) && room.boardLatexBlocks.length > 0;
+    if (!activeExercise && !hasLatexBoard) {
       sendClassMsg(ws, {
         type: 'class:error',
         message: 'Attends que le professeur affiche un exercice au tableau.',
@@ -1475,8 +1938,8 @@ export const handleClassroomMessage = (
     const nextSubmission: StudentSubmission = {
       studentId: sender.id,
       studentName: sender.name,
-      exerciseId: activeExercise.id,
-      exerciseTitle: activeExercise.title,
+      exerciseId: activeExercise?.id || room.boardLatexBlocks[0]?.id || 'latex-board',
+      exerciseTitle: activeExercise?.title || 'Expression au tableau',
       groupId: studentGroup?.id ?? null,
       groupName: studentGroup?.name ?? null,
       imageData,
@@ -1634,6 +2097,16 @@ export const handleClassroomMessage = (
     sender.handRaised = raised;
     sender.handQuestion = raised ? question : '';
     sender.handRaisedAt = raised ? Date.now() : null;
+    sender.lastSeenAt = Date.now();
+    if (raised) {
+      sender.handRaisedCount = (sender.handRaisedCount ?? 0) + 1;
+      if (question) {
+        const hist = Array.isArray(sender.handQuestionsHistory) ? sender.handQuestionsHistory : [];
+        if (!hist.includes(question)) {
+          sender.handQuestionsHistory = [...hist.slice(-9), question];
+        }
+      }
+    }
 
     broadcastClassRoom(room, {
       teacherToast: raised
@@ -1858,6 +2331,9 @@ export const handleClassroomMessage = (
       return true;
     }
     const canSpeak = Boolean(msg.canSpeak);
+    if (!canSpeak) {
+      room.freeMic = false;
+    }
     for (const p of room.participants) {
       if (p.role === 'student') {
         p.canSpeak = canSpeak;
@@ -1875,9 +2351,149 @@ export const handleClassroomMessage = (
     return true;
   }
 
+  if (type === 'class:set_free_mic') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const enabled = Boolean(msg.enabled);
+    room.freeMic = enabled;
+    for (const p of room.participants) {
+      if (p.role === 'student') {
+        p.canSpeak = enabled;
+        if (!enabled) p.micActive = false;
+      }
+    }
+    broadcastClassRoom(room, {
+      classToast: {
+        message: enabled
+          ? 'Free Micro activé : tout le monde peut parler et s’entendre librement (appel groupé).'
+          : 'Free Micro désactivé : retour au mode classe normal.',
+        tone: enabled ? 'success' : 'info',
+      },
+    });
+    return true;
+  }
+
+  if (type === 'class:upsert_board_latex') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const rawId = typeof msg.blockId === 'string' ? msg.blockId.trim() : '';
+    const blockId =
+      rawId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) ||
+      `lx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const rawLatex = typeof msg.latex === 'string' ? msg.latex : '';
+    const cleanLatex = rawLatex
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+      .trim()
+      .slice(0, 4000);
+
+    const idx = room.boardLatexBlocks.findIndex((b) => b.id === blockId);
+    if (!cleanLatex) {
+      if (idx >= 0) {
+        room.boardLatexBlocks.splice(idx, 1);
+        broadcastClassRoom(room);
+      }
+      return true;
+    }
+
+    if (idx >= 0) {
+      room.boardLatexBlocks[idx] = {
+        id: blockId,
+        latex: cleanLatex,
+        updatedAt: Date.now(),
+        drawings: room.boardLatexBlocks[idx].drawings,
+      };
+    } else {
+      room.boardLatexBlocks.push({
+        id: blockId,
+        latex: cleanLatex,
+        updatedAt: Date.now(),
+        drawings: [],
+      });
+      if (room.boardLatexBlocks.length > 40) {
+        room.boardLatexBlocks.splice(0, room.boardLatexBlocks.length - 40);
+      }
+    }
+
+    broadcastClassRoom(room);
+    return true;
+  }
+
+  if (type === 'class:set_board_drawings') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const drawings = sanitizeBoardDrawings(msg.drawings);
+    const targetKind = msg.targetKind === 'page' ? 'page' : 'latex';
+
+    if (targetKind === 'latex') {
+      const blockId = typeof msg.blockId === 'string' ? msg.blockId.trim() : '';
+      const block = room.boardLatexBlocks.find((b) => b.id === blockId);
+      if (!block) return true;
+      block.drawings = drawings;
+      block.updatedAt = Date.now();
+      broadcastClassRoom(room);
+      return true;
+    }
+
+    let targetEx: BoardExercise | null | undefined = room.exercise;
+    if (msg.visibility === 'group' && typeof msg.targetGroupId === 'string') {
+      targetEx = room.groupExercises[msg.targetGroupId];
+    } else if (msg.visibility === 'private' && typeof msg.targetStudentId === 'string') {
+      targetEx = room.privateExercises[msg.targetStudentId];
+    }
+    if (!targetEx) return true;
+
+    const pages: BoardPage[] =
+      Array.isArray(targetEx.pages) && targetEx.pages.length > 0
+        ? targetEx.pages
+        : [
+            {
+              id: targetEx.id,
+              title: targetEx.title,
+              imageData: targetEx.imageData,
+              postedAt: targetEx.postedAt,
+            },
+          ];
+    const pageIdx =
+      typeof msg.pageIndex === 'number' && Number.isFinite(msg.pageIndex)
+        ? Math.max(0, Math.min(pages.length - 1, Math.round(msg.pageIndex)))
+        : typeof targetEx.activePageIndex === 'number'
+          ? Math.max(0, Math.min(pages.length - 1, targetEx.activePageIndex))
+          : 0;
+    if (!pages[pageIdx]) return true;
+    pages[pageIdx] = { ...pages[pageIdx], drawings };
+    targetEx.pages = pages;
+    broadcastClassRoom(room);
+    return true;
+  }
+
+  if (type === 'class:delete_board_latex') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const blockId = typeof msg.blockId === 'string' ? msg.blockId.trim() : '';
+    if (blockId === 'ALL') {
+      room.boardLatexBlocks = [];
+    } else if (blockId) {
+      room.boardLatexBlocks = room.boardLatexBlocks.filter((b) => b.id !== blockId);
+    }
+    broadcastClassRoom(room);
+    return true;
+  }
+
   if (type === 'class:set_audio_state') {
     const requestedMic = Boolean(msg.micActive);
     sender.micActive = requestedMic && (isAuthorizedTeacher || sender.canSpeak);
+    sender.lastSeenAt = Date.now();
+    if (sender.micActive) {
+      sender.spokeInClass = true;
+    }
     broadcastClassRoom(room);
     return true;
   }
@@ -1987,6 +2603,274 @@ export const handleClassroomMessage = (
     return true;
   }
 
+  if (type === 'class:audio_pcm') {
+    if (!isAuthorizedTeacher && !sender.canSpeak) return true;
+    const pcmBase64 = typeof msg.pcmBase64 === 'string' ? msg.pcmBase64 : '';
+    if (!pcmBase64 || pcmBase64.length > 48000 || !/^[A-Za-z0-9+/=]+$/.test(pcmBase64)) {
+      return true;
+    }
+    const rawRate = typeof msg.sampleRate === 'number' ? msg.sampleRate : Number(msg.sampleRate);
+    const sampleRate =
+      Number.isFinite(rawRate) && rawRate >= 8000 && rawRate <= 48000
+        ? Math.round(rawRate)
+        : 16000;
+
+    const restrictToTeacher = !room.freeMic && sender.role === 'student';
+    const rawTargets = Array.isArray(msg.targetIds)
+      ? msg.targetIds.filter((id): id is string => typeof id === 'string')
+      : null;
+
+    const payload: ClassServerMessage = {
+      type: 'class:audio_pcm',
+      fromId: sender.id,
+      fromName: sender.name,
+      sampleRate,
+      pcmBase64,
+    };
+
+    if (rawTargets) {
+      for (const targetId of rawTargets) {
+        if (targetId === sender.id) continue;
+        if (restrictToTeacher && targetId !== room.teacherId) continue;
+        const targetWs = room.sockets.get(targetId);
+        if (targetWs) {
+          sendClassMsg(targetWs, payload);
+        }
+      }
+    } else {
+      room.sockets.forEach((targetWs, pid) => {
+        if (pid === sender.id) return;
+        if (restrictToTeacher && pid !== room.teacherId) return;
+        sendClassMsg(targetWs, payload);
+      });
+    }
+    return true;
+  }
+
+  if (type === 'class:set_board_video') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const kind = typeof msg.kind === 'string' ? msg.kind : '';
+    const titleRaw = typeof msg.title === 'string' ? msg.title.trim().slice(0, 120) : '';
+    const now = Date.now();
+
+    if (kind === 'camera') {
+      cleanupClassroomVideos(room.code);
+      const facingMode = msg.facingMode === 'environment' ? 'environment' : 'user';
+      const mirrored = Boolean(msg.mirrored);
+      room.boardVideo = {
+        id: `cam-${now.toString(36)}`,
+        kind: 'camera',
+        title: titleRaw || `Caméra en direct · ${room.teacherName}`,
+        playing: true,
+        currentTime: 0,
+        updatedAt: now,
+        facingMode,
+        mirrored,
+      };
+      broadcastClassRoom(room, {
+        classToast: {
+          message: `${room.teacherName} a ouvert sa caméra en direct au tableau.`,
+          tone: 'info',
+        },
+      });
+      return true;
+    }
+
+    if (kind === 'uploaded') {
+      const videoId = typeof msg.videoId === 'string' ? msg.videoId.trim() : '';
+      const stored = getUploadedClassroomVideo(room.code, videoId);
+      if (!stored) {
+        sendClassMsg(ws, {
+          type: 'class:error',
+          message: 'Vidéo introuvable ou expirée sur le serveur.',
+        });
+        return true;
+      }
+      room.boardVideo = {
+        id: stored.videoId,
+        kind: 'uploaded',
+        title: titleRaw || 'Vidéo du cours',
+        url: `/api/classroom/video/${encodeURIComponent(room.code)}/${encodeURIComponent(stored.videoId)}`,
+        playing: Boolean(msg.playing),
+        currentTime: 0,
+        playbackRate: 1,
+        updatedAt: now,
+      };
+      broadcastClassRoom(room, {
+        classToast: {
+          message: `Vidéo « ${room.boardVideo.title} » affichée au tableau.`,
+          tone: 'success',
+        },
+      });
+      return true;
+    }
+
+    if (kind === 'youtube' || kind === 'external') {
+      const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
+      const ytId = extractYoutubeIdFromUrl(rawUrl);
+      if (ytId) {
+        cleanupClassroomVideos(room.code);
+        room.boardVideo = {
+          id: `yt-${now.toString(36)}`,
+          kind: 'youtube',
+          title: titleRaw || 'Vidéo YouTube',
+          youtubeId: ytId,
+          url: `https://www.youtube.com/watch?v=${ytId}`,
+          playing: false,
+          currentTime: 0,
+          updatedAt: now,
+        };
+        broadcastClassRoom(room, {
+          classToast: {
+            message: `Vidéo « ${room.boardVideo.title} » partagée au tableau.`,
+            tone: 'success',
+          },
+        });
+        return true;
+      }
+      const safeUrl = isSafeExternalVideoUrl(rawUrl);
+      if (!safeUrl || kind === 'youtube') {
+        sendClassMsg(ws, {
+          type: 'class:error',
+          message: 'Lien vidéo invalide. Utilise un lien YouTube ou une adresse https:// directe (.mp4, .webm).',
+        });
+        return true;
+      }
+      cleanupClassroomVideos(room.code);
+      room.boardVideo = {
+        id: `ext-${now.toString(36)}`,
+        kind: 'external',
+        title: titleRaw || 'Vidéo en ligne',
+        url: safeUrl,
+        playing: false,
+        currentTime: 0,
+        playbackRate: 1,
+        updatedAt: now,
+      };
+      broadcastClassRoom(room, {
+        classToast: {
+          message: `Vidéo « ${room.boardVideo.title} » affichée au tableau.`,
+          tone: 'success',
+        },
+      });
+      return true;
+    }
+
+    return true;
+  }
+
+  if (type === 'class:control_board_video') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    if (!room.boardVideo) return true;
+    const now = Date.now();
+    const cur = room.boardVideo;
+    const playing =
+      typeof msg.playing === 'boolean' ? msg.playing : cur.playing;
+    const rawTime = typeof msg.currentTime === 'number' ? msg.currentTime : Number(msg.currentTime);
+    const currentTime =
+      Number.isFinite(rawTime) && rawTime >= 0
+        ? Math.min(86_400, Math.round(rawTime * 100) / 100)
+        : cur.currentTime;
+    const rawRate = typeof msg.playbackRate === 'number' ? msg.playbackRate : Number(msg.playbackRate);
+    const playbackRate =
+      Number.isFinite(rawRate) && rawRate >= 0.25 && rawRate <= 3
+        ? Math.round(rawRate * 100) / 100
+        : cur.playbackRate ?? 1;
+
+    room.boardVideo = {
+      ...cur,
+      playing,
+      currentTime,
+      playbackRate,
+      updatedAt: now,
+      ...(msg.facingMode === 'environment' || msg.facingMode === 'user'
+        ? { facingMode: msg.facingMode }
+        : {}),
+      ...(typeof msg.mirrored === 'boolean' ? { mirrored: msg.mirrored } : {}),
+    };
+    broadcastClassRoom(room);
+    return true;
+  }
+
+  if (type === 'class:clear_board_video') {
+    if (!isAuthorizedTeacher) {
+      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
+      return true;
+    }
+    const wasCam = room.boardVideo?.kind === 'camera';
+    room.boardVideo = null;
+    cleanupClassroomVideos(room.code);
+    broadcastClassRoom(room, {
+      classToast: wasCam
+        ? { message: 'Le professeur a fermé sa caméra.', tone: 'info' }
+        : undefined,
+    });
+    return true;
+  }
+
+  if (type === 'class:video_signal') {
+    const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+    const signalRaw = msg.signal as RtcSignalPayload | undefined;
+    if (!targetId || !signalRaw || typeof signalRaw !== 'object') return true;
+    if (
+      signalRaw.kind !== 'offer' &&
+      signalRaw.kind !== 'answer' &&
+      signalRaw.kind !== 'ice' &&
+      signalRaw.kind !== 'request_offer'
+    ) {
+      return true;
+    }
+    if (typeof signalRaw.sdp === 'string' && signalRaw.sdp.length > 48_000) return true;
+    const targetSocket = room.sockets.get(targetId);
+    if (!targetSocket) return true;
+    sendClassMsg(targetSocket, {
+      type: 'class:video_signal',
+      fromId: sender.id,
+      fromName: sender.name,
+      signal: signalRaw,
+    });
+    return true;
+  }
+
+  if (type === 'class:camera_frame') {
+    if (!isAuthorizedTeacher || room.boardVideo?.kind !== 'camera') return true;
+    const frameData = typeof msg.frameData === 'string' ? msg.frameData : '';
+    if (
+      frameData.length === 0 ||
+      frameData.length > 180_000 ||
+      !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(frameData)
+    ) {
+      return true;
+    }
+    const rawTargets = Array.isArray(msg.targetIds)
+      ? msg.targetIds.filter((id): id is string => typeof id === 'string')
+      : null;
+    const payload: ClassServerMessage = {
+      type: 'class:camera_frame',
+      fromId: sender.id,
+      frameData,
+    };
+    if (rawTargets) {
+      for (const tid of rawTargets) {
+        if (tid === sender.id) continue;
+        const targetWs = room.sockets.get(tid);
+        if (targetWs) sendClassMsg(targetWs, payload);
+      }
+    } else {
+      room.sockets.forEach((targetWs, pid) => {
+        if (pid === sender.id) return;
+        sendClassMsg(targetWs, payload);
+      });
+    }
+    return true;
+  }
+
   if (type === 'class:update_schedule') {
     if (!isAuthorizedTeacher) {
       sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
@@ -2010,8 +2894,12 @@ export const handleClassroomMessage = (
     room.sockets.delete(senderId);
     sender.connected = false;
     sender.micActive = false;
+    sender.lastSeenAt = Date.now();
     if (sender.role === 'student') {
       sender.handRaised = false;
+    }
+    if (senderId === room.teacherId && room.boardVideo?.kind === 'camera') {
+      room.boardVideo = null;
     }
     binding.roomCode = null;
     binding.participantId = null;
@@ -2019,359 +2907,6 @@ export const handleClassroomMessage = (
     // IMPORTANT: Keep classroom alive! Only class:close destroys the classroom.
     broadcastClassRoom(room);
     if (room.isOpen) broadcastOpenClassrooms();
-    return true;
-  }
-
-  if (type === 'class:publish_quiz') {
-    if (!isAuthorizedTeacher) {
-      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
-      return true;
-    }
-
-    const rawTitle = typeof msg.title === 'string' ? msg.title.trim().slice(0, 120) : '';
-    const title = rawTitle || 'Test objectif interactif';
-    const sourceDocName =
-      typeof msg.sourceDocName === 'string' ? msg.sourceDocName.trim().slice(0, 120) : undefined;
-    const immediateFeedback = Boolean(msg.immediateFeedback);
-    const visibility: BoardVisibility =
-      msg.visibility === 'private'
-        ? 'private'
-        : msg.visibility === 'group'
-          ? 'group'
-          : 'public';
-
-    const rawQuestions = Array.isArray(msg.questions) ? msg.questions : [];
-    const questions: QuizQuestion[] = [];
-    for (let i = 0; i < rawQuestions.length && questions.length < 50; i++) {
-      const q = rawQuestions[i] as Record<string, unknown> | undefined;
-      if (!q || typeof q !== 'object') continue;
-      const qType: QuizQuestionType =
-        q.type === 'true_false' || q.type === 'multiple_select' || q.type === 'fill_click'
-          ? q.type
-          : 'qcm';
-      const prompt = typeof q.prompt === 'string' ? q.prompt.trim().slice(0, 500) : '';
-      if (!prompt) continue;
-      const options = Array.isArray(q.options)
-        ? q.options
-            .filter((o): o is string => typeof o === 'string')
-            .map((o) => o.trim().slice(0, 220))
-            .filter(Boolean)
-            .slice(0, 6)
-        : [];
-      if (options.length < 2) continue;
-      const rawCorrect = Array.isArray(q.correctIndices)
-        ? q.correctIndices.filter(
-            (idx): idx is number =>
-              typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx < options.length
-          )
-        : [];
-      const correctIndices = Array.from(new Set(rawCorrect));
-      if (correctIndices.length === 0) correctIndices.push(0);
-      const points =
-        typeof q.points === 'number' && Number.isFinite(q.points)
-          ? Math.max(1, Math.min(10, Math.round(q.points)))
-          : 1;
-      const explanation =
-        typeof q.explanation === 'string' && q.explanation.trim()
-          ? q.explanation.trim().slice(0, 400)
-          : undefined;
-      questions.push({
-        id:
-          typeof q.id === 'string' && q.id.trim()
-            ? q.id.trim().slice(0, 40)
-            : `q-${Date.now().toString(36)}-${i + 1}`,
-        type: qType,
-        prompt,
-        options,
-        correctIndices: qType === 'multiple_select' ? correctIndices : [correctIndices[0]],
-        explanation,
-        points,
-      });
-    }
-
-    if (questions.length === 0) {
-      sendClassMsg(ws, {
-        type: 'class:error',
-        message: 'Le test doit contenir au moins une question valide.',
-      });
-      return true;
-    }
-
-    if (visibility === 'group') {
-      const targetGroupId = typeof msg.targetGroupId === 'string' ? msg.targetGroupId : '';
-      const group = room.groups.find((g) => g.id === targetGroupId);
-      if (!group) {
-        sendClassMsg(ws, {
-          type: 'class:error',
-          message: 'Sélectionne un sous-groupe pour publier ce test.',
-        });
-        return true;
-      }
-      const prevId = room.groupQuizzes[group.id]?.id;
-      if (prevId) {
-        room.quizAttempts = room.quizAttempts.filter((a) => a.quizId !== prevId);
-      }
-      room.groupQuizzes[group.id] = {
-        id: `gq-${Date.now().toString(36)}`,
-        title,
-        sourceDocName,
-        visibility: 'group',
-        targetGroupId: group.id,
-        targetGroupName: group.name,
-        status: 'active',
-        immediateFeedback,
-        publishedAt: Date.now(),
-        questions,
-      };
-      broadcastClassRoom(room, {
-        groupToast: {
-          groupId: group.id,
-          message: `Nouveau QCM / test pour « ${group.name} » : ${title}`,
-          tone: 'info',
-        },
-        teacherToast: {
-          message: `Test publié pour le sous-groupe « ${group.name} ».`,
-          tone: 'success',
-        },
-      });
-      return true;
-    }
-
-    if (visibility === 'private') {
-      const targetId = typeof msg.targetStudentId === 'string' ? msg.targetStudentId : '';
-      const target = room.participants.find((p) => p.id === targetId && p.role === 'student');
-      if (!target) {
-        sendClassMsg(ws, {
-          type: 'class:error',
-          message: 'Sélectionne un élève pour envoyer ce test privé.',
-        });
-        return true;
-      }
-      const prevId = room.privateQuizzes[target.id]?.id;
-      if (prevId) {
-        room.quizAttempts = room.quizAttempts.filter((a) => a.quizId !== prevId);
-      }
-      room.privateQuizzes[target.id] = {
-        id: `pq-${Date.now().toString(36)}`,
-        title,
-        sourceDocName,
-        visibility: 'private',
-        targetStudentId: target.id,
-        targetStudentName: target.name,
-        status: 'active',
-        immediateFeedback,
-        publishedAt: Date.now(),
-        questions,
-      };
-      broadcastClassRoom(room, {
-        targetToast: {
-          studentId: target.id,
-          message: `Nouveau test privé reçu : ${title}`,
-          tone: 'info',
-        },
-        teacherToast: {
-          message: `Test privé envoyé à ${target.name}.`,
-          tone: 'success',
-        },
-      });
-      return true;
-    }
-
-    if (room.quiz?.id) {
-      room.quizAttempts = room.quizAttempts.filter((a) => a.quizId !== room.quiz!.id);
-    }
-    room.quiz = {
-      id: `qz-${Date.now().toString(36)}`,
-      title,
-      sourceDocName,
-      visibility: 'public',
-      status: 'active',
-      immediateFeedback,
-      publishedAt: Date.now(),
-      questions,
-    };
-    broadcastClassRoom(room, {
-      classToast: {
-        message: `Nouveau QCM / test en ligne : ${title} (${questions.length} question${questions.length > 1 ? 's' : ''})`,
-        tone: 'info',
-      },
-    });
-    return true;
-  }
-
-  if (type === 'class:submit_quiz') {
-    if (sender.role !== 'student') {
-      sendClassMsg(ws, { type: 'class:error', message: 'Seuls les élèves répondent au test.' });
-      return true;
-    }
-
-    const quizId = typeof msg.quizId === 'string' ? msg.quizId : '';
-    const studentVisibleQuizzes: ClassroomQuiz[] = [];
-    if (room.privateQuizzes[sender.id]) studentVisibleQuizzes.push(room.privateQuizzes[sender.id]);
-    if (sender.groupId && room.groupQuizzes[sender.groupId]) {
-      studentVisibleQuizzes.push(room.groupQuizzes[sender.groupId]);
-    }
-    if (room.quiz) studentVisibleQuizzes.push(room.quiz);
-
-    const targetQuiz = studentVisibleQuizzes.find((q) => q.id === quizId);
-    if (!targetQuiz) {
-      sendClassMsg(ws, {
-        type: 'class:error',
-        message: 'Ce test n’est plus actif ou ne t’est pas destiné.',
-      });
-      return true;
-    }
-
-    const rawAnswers =
-      msg.answers && typeof msg.answers === 'object'
-        ? (msg.answers as Record<string, unknown>)
-        : {};
-
-    const cleanAnswers: Record<string, number[]> = {};
-    const questionResults: Record<string, boolean> = {};
-    let score = 0;
-    let maxScore = 0;
-
-    for (const q of targetQuiz.questions) {
-      const pts = q.points || 1;
-      maxScore += pts;
-      const provided = rawAnswers[q.id];
-      const selected = Array.isArray(provided)
-        ? Array.from(
-            new Set(
-              provided.filter(
-                (idx): idx is number =>
-                  typeof idx === 'number' &&
-                  Number.isInteger(idx) &&
-                  idx >= 0 &&
-                  idx < q.options.length
-              )
-            )
-          ).sort((a, b) => a - b)
-        : [];
-      const normalizedSelected =
-        q.type === 'multiple_select' ? selected : selected.slice(0, 1);
-      cleanAnswers[q.id] = normalizedSelected;
-
-      const expected = [...(q.correctIndices || [])].sort((a, b) => a - b);
-      const isCorrect =
-        expected.length > 0 &&
-        normalizedSelected.length === expected.length &&
-        normalizedSelected.every((val, i) => val === expected[i]);
-
-      questionResults[q.id] = isCorrect;
-      if (isCorrect) score += pts;
-    }
-
-    const studentGroup = sender.groupId
-      ? room.groups.find((g) => g.id === sender.groupId)
-      : undefined;
-
-    const attempt: QuizAttempt = {
-      studentId: sender.id,
-      studentName: sender.name,
-      groupId: studentGroup?.id ?? null,
-      groupName: studentGroup?.name ?? null,
-      quizId: targetQuiz.id,
-      answers: cleanAnswers,
-      submittedAt: Date.now(),
-      score,
-      maxScore,
-      questionResults,
-    };
-
-    const existingIdx = room.quizAttempts.findIndex(
-      (a) => a.quizId === targetQuiz.id && a.studentId === sender.id
-    );
-    if (existingIdx >= 0) {
-      room.quizAttempts[existingIdx] = attempt;
-    } else {
-      room.quizAttempts.push(attempt);
-    }
-
-    broadcastClassRoom(room, {
-      teacherToast: {
-        message: `${sender.name} a répondu au test « ${targetQuiz.title} » (${score}/${maxScore}).`,
-        tone: 'success',
-      },
-    });
-    return true;
-  }
-
-  if (type === 'class:reveal_quiz') {
-    if (!isAuthorizedTeacher) {
-      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
-      return true;
-    }
-    const quizId = typeof msg.quizId === 'string' ? msg.quizId : '';
-    const nextStatus = msg.status === 'active' ? 'active' : 'revealed';
-
-    let target: ClassroomQuiz | null = null;
-    if (room.quiz?.id === quizId) target = room.quiz;
-    if (!target) {
-      for (const gq of Object.values(room.groupQuizzes)) {
-        if (gq.id === quizId) {
-          target = gq;
-          break;
-        }
-      }
-    }
-    if (!target) {
-      for (const pq of Object.values(room.privateQuizzes)) {
-        if (pq.id === quizId) {
-          target = pq;
-          break;
-        }
-      }
-    }
-    if (!target) return true;
-
-    target.status = nextStatus;
-    broadcastClassRoom(room, {
-      classToast:
-        nextStatus === 'revealed' && target.visibility === 'public'
-          ? { message: `Corrigé du test « ${target.title} » affiché !`, tone: 'info' }
-          : undefined,
-      groupToast:
-        nextStatus === 'revealed' && target.visibility === 'group' && target.targetGroupId
-          ? {
-              groupId: target.targetGroupId,
-              message: `Corrigé du test « ${target.title} » affiché !`,
-              tone: 'info',
-            }
-          : undefined,
-      targetToast:
-        nextStatus === 'revealed' && target.visibility === 'private' && target.targetStudentId
-          ? {
-              studentId: target.targetStudentId,
-              message: `Corrigé de ton test « ${target.title} » affiché !`,
-              tone: 'info',
-            }
-          : undefined,
-    });
-    return true;
-  }
-
-  if (type === 'class:clear_quiz') {
-    if (!isAuthorizedTeacher) {
-      sendClassMsg(ws, { type: 'class:error', message: 'Action réservée au professeur.' });
-      return true;
-    }
-    let clearedId: string | undefined;
-    if (msg.visibility === 'group' && typeof msg.targetGroupId === 'string') {
-      clearedId = room.groupQuizzes[msg.targetGroupId]?.id;
-      delete room.groupQuizzes[msg.targetGroupId];
-    } else if (msg.visibility === 'private' && typeof msg.targetStudentId === 'string') {
-      clearedId = room.privateQuizzes[msg.targetStudentId]?.id;
-      delete room.privateQuizzes[msg.targetStudentId];
-    } else {
-      clearedId = room.quiz?.id;
-      room.quiz = null;
-    }
-    if (clearedId) {
-      room.quizAttempts = room.quizAttempts.filter((a) => a.quizId !== clearedId);
-    }
-    broadcastClassRoom(room);
     return true;
   }
 

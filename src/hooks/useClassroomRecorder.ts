@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BoardDrawingStroke, BoardLatexBlock } from '../types/classroom';
+import { drawBoardStrokesOnCanvas, renderLatexPanelOnCanvas } from '../utils/canvasMathRenderer';
 
 export type RecordingMode = 'video' | 'audio';
 export type RecordingState = 'idle' | 'recording' | 'paused';
@@ -11,8 +13,9 @@ export interface BoardVideoSnapshot {
   timerLabel: string;
   exerciseTitle?: string | null;
   exerciseImageData?: string | null;
+  exerciseDrawings?: BoardDrawingStroke[];
   activeSpeakers: string[];
-  activeQuizTitle?: string | null;
+  latexBlocks?: BoardLatexBlock[];
 }
 
 interface UseClassroomRecorderOptions {
@@ -206,53 +209,89 @@ export function useClassroomRecorder({
       ctx.font = 'bold 20px ui-monospace, monospace';
       ctx.fillText(snap.timerLabel || '00:00', canvas.width - 154, 59);
 
-      // Main board surface
+      // Main board surface (and LaTeX panel if latexBlocks present)
+      const latexBlocks = snap.latexBlocks || [];
+      const hasLatex = latexBlocks.length > 0;
+      const hasImageBoard = Boolean(snap.exerciseImageData);
+      const totalInnerW = canvas.width - 48;
       const boardX = 24;
       const boardY = 100;
-      const boardW = canvas.width - 48;
       const boardH = canvas.height - 176;
-      ctx.fillStyle = '#131C31';
-      drawRoundedRect(ctx, boardX, boardY, boardW, boardH, 20);
-      ctx.fill();
-      ctx.strokeStyle = '#26334D';
-      ctx.lineWidth = 2;
-      ctx.stroke();
 
-      if (snap.exerciseTitle) {
-        ctx.fillStyle = '#38BDF8';
-        ctx.font = 'bold 18px system-ui, -apple-system, sans-serif';
-        ctx.fillText(`Tableau : ${snap.exerciseTitle}`.slice(0, 82), boardX + 24, boardY + 34);
+      if (!hasLatex || hasImageBoard) {
+        const boardW = hasLatex ? Math.round(totalInnerW * 0.49) : totalInnerW;
+
+        // Board container
+        ctx.fillStyle = '#131C31';
+        drawRoundedRect(ctx, boardX, boardY, boardW, boardH, 20);
+        ctx.fill();
+        ctx.strokeStyle = '#26334D';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        if (snap.exerciseTitle) {
+          ctx.fillStyle = '#38BDF8';
+          ctx.font = 'bold 18px system-ui, -apple-system, sans-serif';
+          ctx.fillText(`Tableau : ${snap.exerciseTitle}`.slice(0, 50), boardX + 20, boardY + 34);
+        }
+
+        if (cachedImg && cachedReady && cachedImg.naturalWidth > 0 && cachedImg.naturalHeight > 0) {
+          const padTop = snap.exerciseTitle ? 50 : 20;
+          const padSide = 20;
+          const availW = boardW - padSide * 2;
+          const availH = boardH - padTop - 20;
+          const scale = Math.min(availW / cachedImg.naturalWidth, availH / cachedImg.naturalHeight);
+          const drawW = cachedImg.naturalWidth * scale;
+          const drawH = cachedImg.naturalHeight * scale;
+          const drawX = boardX + (boardW - drawW) / 2;
+          const drawY = boardY + padTop + (availH - drawH) / 2;
+          ctx.drawImage(cachedImg, drawX, drawY, drawW, drawH);
+          if (snap.exerciseDrawings && snap.exerciseDrawings.length > 0) {
+            drawBoardStrokesOnCanvas(ctx, snap.exerciseDrawings, drawX, drawY, drawW, drawH);
+          }
+        } else {
+          ctx.fillStyle = '#94A3B8';
+          ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+          ctx.textAlign = 'center';
+          const centerText = `Cours : ${snap.roomTitle}`;
+          ctx.fillText(centerText.slice(0, 48), boardX + boardW / 2, boardY + boardH / 2 - 12);
+          ctx.fillStyle = '#64748B';
+          ctx.font = '16px system-ui, -apple-system, sans-serif';
+          ctx.fillText(
+            snap.exerciseImageData ? 'Chargement du tableau…' : 'Tableau synchronisé',
+            boardX + boardW / 2,
+            boardY + boardH / 2 + 20
+          );
+          ctx.textAlign = 'left';
+        }
       }
 
-      if (cachedImg && cachedReady && cachedImg.naturalWidth > 0 && cachedImg.naturalHeight > 0) {
-        const padTop = snap.exerciseTitle ? 50 : 20;
-        const padSide = 24;
-        const availW = boardW - padSide * 2;
-        const availH = boardH - padTop - 20;
-        const scale = Math.min(availW / cachedImg.naturalWidth, availH / cachedImg.naturalHeight);
-        const drawW = cachedImg.naturalWidth * scale;
-        const drawH = cachedImg.naturalHeight * scale;
-        const drawX = boardX + (boardW - drawW) / 2;
-        const drawY = boardY + padTop + (availH - drawH) / 2;
-        ctx.drawImage(cachedImg, drawX, drawY, drawW, drawH);
-      } else {
-        ctx.fillStyle = '#94A3B8';
-        ctx.font = '600 24px system-ui, -apple-system, sans-serif';
-        ctx.textAlign = 'center';
-        const centerText = snap.activeQuizTitle
-          ? `QCM en cours : ${snap.activeQuizTitle}`
-          : `Cours en direct avec ${snap.teacherName}`;
-        ctx.fillText(centerText.slice(0, 64), canvas.width / 2, boardY + boardH / 2 - 8);
-        ctx.fillStyle = '#64748B';
-        ctx.font = '18px system-ui, -apple-system, sans-serif';
-        ctx.fillText(
-          snap.exerciseImageData
-            ? 'Chargement de l’image du tableau…'
-            : 'Audio de la classe + tableau synchronisé',
-          canvas.width / 2,
-          boardY + boardH / 2 + 28
-        );
-        ctx.textAlign = 'left';
+      // LaTeX panel (full width when no image board, or right 50% alongside image board)
+      if (hasLatex) {
+        const latexIsFull = !hasImageBoard;
+        const leftBoardW = latexIsFull ? 0 : Math.round(totalInnerW * 0.49);
+        const latexX = latexIsFull ? boardX : boardX + leftBoardW + 16;
+        const latexW = latexIsFull ? totalInnerW : totalInnerW - leftBoardW - 16;
+
+        ctx.fillStyle = '#131C31';
+        drawRoundedRect(ctx, latexX, boardY, latexW, boardH, 20);
+        ctx.fill();
+        ctx.strokeStyle = '#26334D';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.fillStyle = '#38BDF8';
+        ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+        ctx.fillText('Tableau Mathématiques & LaTeX en direct', latexX + 20, boardY + 32);
+
+        renderLatexPanelOnCanvas(ctx, {
+          x: latexX,
+          y: boardY,
+          width: latexW,
+          height: boardH,
+          blocks: latexBlocks,
+          isFullWidth: latexIsFull,
+        });
       }
 
       // Bottom speaker strip
@@ -272,7 +311,7 @@ export function useClassroomRecorder({
     };
 
     renderFrame();
-    boardDrawTimerRef.current = window.setInterval(renderFrame, 200);
+    boardDrawTimerRef.current = window.setInterval(renderFrame, 100);
     const stream = canvas.captureStream(15);
     boardStreamRef.current = stream;
     return stream;
@@ -397,9 +436,24 @@ export function useClassroomRecorder({
         extensionRef.current = ext;
         mimeTypeRef.current = mimeType || (mode === 'video' ? 'video/webm' : 'audio/webm');
 
-        const recorder = mimeType
-          ? new MediaRecorder(combinedStream, { mimeType })
-          : new MediaRecorder(combinedStream);
+        const recorderOptions: MediaRecorderOptions = {
+          audioBitsPerSecond: 128_000,
+        };
+        if (mimeType) {
+          recorderOptions.mimeType = mimeType;
+        }
+        if (mode === 'video') {
+          recorderOptions.videoBitsPerSecond = 2_500_000;
+        }
+
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(combinedStream, recorderOptions);
+        } catch {
+          recorder = mimeType
+            ? new MediaRecorder(combinedStream, { mimeType })
+            : new MediaRecorder(combinedStream);
+        }
 
         chunksRef.current = [];
         recorder.ondataavailable = (event: BlobEvent) => {

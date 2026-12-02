@@ -4,12 +4,27 @@ import path from 'node:path';
 import type { Request } from 'express';
 import type {
   AdminStatus,
+  CourseRatingRecord,
+  StudentFormationRequestRecord,
+  StudentFormationStatus,
   TrainerAccessRequestRecord,
   TrainerCodeRecord,
   TrainerProfile,
+  TrainerRatingSummary,
   TrainerRequestStatus,
   TrainerVideoPreview,
+  TrainingAttendeeRecord,
+  TrainingSessionRecord,
+  TrainingSessionStatus,
+  TrainingSubmissionStatus,
 } from '../src/types/auth.ts';
+import type {
+  ClassroomGroup,
+  ClassroomMessage,
+  ClassroomParticipant,
+  StudentSubmission,
+} from '../src/types/classroom.ts';
+import { isCloudflareTurnConfigured } from './turnService.ts';
 
 interface StoredAdminCredential {
   salt: string;
@@ -30,12 +45,23 @@ interface StoredTrainerRequest extends TrainerAccessRequestRecord {
   trackingTokenHash: string;
 }
 
+interface StoredCourseRating extends CourseRatingRecord {
+  participantHash: string;
+}
+
+interface StoredStudentFormationRequest extends StudentFormationRequestRecord {
+  voterHashes: string[];
+}
+
 interface PersistedAuthStore {
   version: number;
   adminCred: StoredAdminCredential | null;
   trainerCodes: StoredTrainerCode[];
   trainerRequests: StoredTrainerRequest[];
   trainerProfiles: Record<string, TrainerProfile>;
+  courseRatings: StoredCourseRating[];
+  studentFormationRequests: StoredStudentFormationRequest[];
+  trainingSessions: TrainingSessionRecord[];
 }
 
 export interface VerifiedAuthToken {
@@ -46,7 +72,22 @@ export interface VerifiedAuthToken {
   exp: number;
 }
 
-const AUTH_STORE_PATH = path.resolve('/tmp/calcul-litteral-auth.json');
+const LEGACY_TMP_STORE_PATH = path.resolve('/tmp/calcul-litteral-auth.json');
+const resolveAuthStorePath = (): string => {
+  const customDir = (process.env.AUTH_STORE_DIR || '').trim();
+  const preferredDir = customDir ? path.resolve(customDir) : path.resolve(process.cwd(), '.data');
+  try {
+    fs.mkdirSync(preferredDir, { recursive: true, mode: 0o700 });
+    const target = path.join(preferredDir, 'sapiens-auth.json');
+    if (!fs.existsSync(target) && fs.existsSync(LEGACY_TMP_STORE_PATH)) {
+      fs.copyFileSync(LEGACY_TMP_STORE_PATH, target);
+    }
+    return target;
+  } catch {
+    return LEGACY_TMP_STORE_PATH;
+  }
+};
+const AUTH_STORE_PATH = resolveAuthStorePath();
 const AUTH_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const TRAINER_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -96,6 +137,9 @@ const loadStore = (): PersistedAuthStore => {
         trainerCodes: [],
         trainerRequests: [],
         trainerProfiles: {},
+        courseRatings: [],
+        studentFormationRequests: [],
+        trainingSessions: [],
       };
     }
     const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
@@ -140,6 +184,37 @@ const loadStore = (): PersistedAuthStore => {
           )
         : [],
       trainerProfiles: rawProfiles,
+      courseRatings: Array.isArray(parsed.courseRatings)
+        ? parsed.courseRatings.filter(
+            (cr) =>
+              cr &&
+              typeof cr.id === 'string' &&
+              typeof cr.roomCode === 'string' &&
+              typeof cr.rating === 'number' &&
+              cr.rating >= 1 &&
+              cr.rating <= 5 &&
+              typeof cr.participantHash === 'string'
+          )
+        : [],
+      studentFormationRequests: Array.isArray(parsed.studentFormationRequests)
+        ? parsed.studentFormationRequests.filter(
+            (sfr) =>
+              sfr &&
+              typeof sfr.id === 'string' &&
+              typeof sfr.subject === 'string' &&
+              typeof sfr.lessonTitle === 'string' &&
+              Array.isArray(sfr.voterHashes)
+          )
+        : [],
+      trainingSessions: Array.isArray(parsed.trainingSessions)
+        ? parsed.trainingSessions.filter(
+            (ts) =>
+              ts &&
+              typeof ts.roomCode === 'string' &&
+              typeof ts.startedAt === 'number' &&
+              Array.isArray(ts.attendees)
+          )
+        : [],
     };
   } catch {
     return {
@@ -148,6 +223,9 @@ const loadStore = (): PersistedAuthStore => {
       trainerCodes: [],
       trainerRequests: [],
       trainerProfiles: {},
+      courseRatings: [],
+      studentFormationRequests: [],
+      trainingSessions: [],
     };
   }
 };
@@ -155,6 +233,10 @@ const loadStore = (): PersistedAuthStore => {
 const store: PersistedAuthStore = loadStore();
 
 const saveStore = () => {
+  const dir = path.dirname(AUTH_STORE_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
   const tmpPath = `${AUTH_STORE_PATH}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, AUTH_STORE_PATH);
@@ -200,12 +282,14 @@ const getEnvAdminPasscode = (): string => (process.env.ADMIN_PASSCODE || '').tri
 export const getAdminStatus = (): AdminStatus => {
   const envPass = getEnvAdminPasscode();
   const pendingRequestsCount = store.trainerRequests.filter((r) => r.status === 'pending').length;
+  const turnActive = isCloudflareTurnConfigured();
   if (envPass.length > 0) {
     return {
       configured: true,
       viaEnv: true,
       isDefaultPassword: false,
       pendingRequestsCount,
+      turnActive,
     };
   }
   return {
@@ -213,17 +297,24 @@ export const getAdminStatus = (): AdminStatus => {
     viaEnv: false,
     isDefaultPassword: Boolean(store.adminCred?.isDefault),
     pendingRequestsCount,
+    turnActive,
   };
 };
 
 export const verifyAdminPassword = (candidate: string): boolean => {
   if (typeof candidate !== 'string' || !candidate) return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
   const envPass = getEnvAdminPasscode();
   if (envPass.length > 0) {
-    return timingSafeStringEqual(candidate, envPass);
+    return timingSafeStringEqual(candidate, envPass) || timingSafeStringEqual(trimmed, envPass);
   }
   if (!store.adminCred) return false;
-  return verifyScryptHash(candidate, store.adminCred.salt, store.adminCred.hash);
+  return (
+    verifyScryptHash(candidate, store.adminCred.salt, store.adminCred.hash) ||
+    (trimmed !== candidate &&
+      verifyScryptHash(trimmed, store.adminCred.salt, store.adminCred.hash))
+  );
 };
 
 export const claimAdminPassword = (
@@ -407,6 +498,21 @@ export const verifyTrainerPassword = (
 ): { ok: true; record: TrainerCodeRecord } | { ok: false } => {
   const clean = typeof candidate === 'string' ? candidate.trim() : '';
   if (!clean) return { ok: false };
+  if (verifyAdminPassword(clean) || verifyAdminPassword(candidate)) {
+    return {
+      ok: true,
+      record: {
+        id: 'admin-master',
+        label: 'Administrateur Principal',
+        formationTitle: 'Formation Administrative',
+        hint: 'Admin',
+        active: true,
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        useCount: 1,
+      },
+    };
+  }
   for (const entry of store.trainerCodes) {
     if (!entry.active) continue;
     if (
@@ -653,8 +759,10 @@ export const verifyAuthToken = (
 
     if (parsed.role === 'trainer') {
       if (!parsed.codeId) return null;
-      const codeEntry = store.trainerCodes.find((c) => c.id === parsed.codeId);
-      if (!codeEntry || !codeEntry.active) return null;
+      if (!parsed.codeId.startsWith('fb-')) {
+        const codeEntry = store.trainerCodes.find((c) => c.id === parsed.codeId);
+        if (!codeEntry || !codeEntry.active) return null;
+      }
     }
 
     if (requiredRole === 'admin' && parsed.role !== 'admin') {
@@ -724,6 +832,130 @@ const buildDefaultProfileFor = (trainerId: string, label?: string, formationTitl
   updatedAt: 0,
 });
 
+const toPublicCourseRating = (r: StoredCourseRating): CourseRatingRecord => ({
+  id: r.id,
+  roomCode: r.roomCode,
+  courseTitle: r.courseTitle,
+  teacherCodeId: r.teacherCodeId ?? null,
+  teacherName: r.teacherName,
+  studentName: r.studentName,
+  rating: r.rating,
+  comment: r.comment,
+  createdAt: r.createdAt,
+});
+
+export const getRatingSummaryForTeacher = (
+  trainerId: string | null | undefined
+): TrainerRatingSummary => {
+  const targetId = trainerId || 'admin-trainer';
+  const matching = store.courseRatings
+    .filter((r) => (r.teacherCodeId || 'admin-trainer') === targetId)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  if (matching.length === 0) {
+    return { average: 0, count: 0, recentRatings: [] };
+  }
+  const sum = matching.reduce((acc, item) => acc + item.rating, 0);
+  const average = Math.round((sum / matching.length) * 10) / 10;
+  return {
+    average,
+    count: matching.length,
+    recentRatings: matching.slice(0, 15).map(toPublicCourseRating),
+  };
+};
+
+export const recordCourseRating = (params: {
+  roomCode: string;
+  participantId: string;
+  courseTitle: string;
+  teacherCodeId: string | null;
+  teacherName: string;
+  studentName: string;
+  rating: number;
+  comment: string;
+}): { ok: true; rating: CourseRatingRecord } | { ok: false; status: number; error: string } => {
+  const cleanRoom = params.roomCode.trim().toUpperCase().slice(0, 12);
+  const cleanPid = params.participantId.trim();
+  if (!cleanRoom || !cleanPid) {
+    return { ok: false, status: 400, error: 'Session de cours invalide pour la notation.' };
+  }
+  const score = Math.round(Number(params.rating));
+  if (!Number.isInteger(score) || score < 1 || score > 5) {
+    return { ok: false, status: 400, error: 'Veuillez choisir une note entre 1 et 5 étoiles.' };
+  }
+
+  const sanitizeText = (raw: string, maxLen: number): string =>
+    raw.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+
+  const courseTitle = sanitizeText(params.courseTitle || '', 80) || 'Séance de cours';
+  const teacherName = sanitizeText(params.teacherName || '', 40) || 'Professeur';
+  const studentName = sanitizeText(params.studentName || '', 40) || 'Élève';
+  const comment = sanitizeText(params.comment || '', 350);
+  const teacherCodeId =
+    typeof params.teacherCodeId === 'string' && params.teacherCodeId.trim()
+      ? params.teacherCodeId.trim().slice(0, 64)
+      : 'admin-trainer';
+
+  const participantHash = crypto
+    .createHash('sha256')
+    .update(`${cleanRoom}:${cleanPid}`)
+    .digest('hex')
+    .slice(0, 32);
+
+  const existingIdx = store.courseRatings.findIndex(
+    (r) => r.roomCode === cleanRoom && r.participantHash === participantHash
+  );
+
+  const entry: StoredCourseRating = {
+    id:
+      existingIdx >= 0
+        ? store.courseRatings[existingIdx].id
+        : `rate-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+    roomCode: cleanRoom,
+    courseTitle,
+    teacherCodeId,
+    teacherName,
+    studentName,
+    rating: score,
+    comment,
+    createdAt: Date.now(),
+    participantHash,
+  };
+
+  if (existingIdx >= 0) {
+    store.courseRatings[existingIdx] = entry;
+  } else {
+    store.courseRatings.push(entry);
+    if (store.courseRatings.length > 500) {
+      store.courseRatings = store.courseRatings.slice(-500);
+    }
+  }
+
+  attachRatingToTrainingSession(cleanRoom, cleanPid, score, comment);
+  saveStore();
+  return { ok: true, rating: toPublicCourseRating(entry) };
+};
+
+export const listCourseRatings = (
+  teacherCodeId?: string | null,
+  limit = 30
+): { ratings: CourseRatingRecord[]; average: number; count: number } => {
+  const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+  const filtered = teacherCodeId
+    ? store.courseRatings.filter((r) => (r.teacherCodeId || 'admin-trainer') === teacherCodeId)
+    : store.courseRatings;
+  const sorted = [...filtered].sort((a, b) => b.createdAt - a.createdAt);
+  const count = sorted.length;
+  const average =
+    count > 0
+      ? Math.round((sorted.reduce((sum, item) => sum + item.rating, 0) / count) * 10) / 10
+      : 0;
+  return {
+    ratings: sorted.slice(0, safeLimit).map(toPublicCourseRating),
+    average,
+    count,
+  };
+};
+
 export const getMyTrainerProfile = (verified: VerifiedAuthToken): TrainerProfile => {
   const trainerId = verified.role === 'trainer' && verified.codeId ? verified.codeId : 'admin-trainer';
   const codeRecord =
@@ -732,17 +964,22 @@ export const getMyTrainerProfile = (verified: VerifiedAuthToken): TrainerProfile
       : undefined;
 
   const existing = store.trainerProfiles[trainerId];
+  const ratingSummary = getRatingSummaryForTeacher(trainerId);
   if (existing) {
     return {
       ...existing,
       formationTitle: existing.formationTitle ?? codeRecord?.formationTitle ?? null,
+      ratingSummary,
     };
   }
-  return buildDefaultProfileFor(
-    trainerId,
-    codeRecord?.label ?? verified.label ?? 'Formateur',
-    codeRecord?.formationTitle ?? null
-  );
+  return {
+    ...buildDefaultProfileFor(
+      trainerId,
+      codeRecord?.label ?? verified.label ?? 'Formateur',
+      codeRecord?.formationTitle ?? null
+    ),
+    ratingSummary,
+  };
 };
 
 export const upsertMyTrainerProfile = (
@@ -750,12 +987,15 @@ export const upsertMyTrainerProfile = (
   input: Record<string, unknown>
 ): { ok: true; profile: TrainerProfile } | { ok: false; status: number; error: string } => {
   const trainerId = verified.role === 'trainer' && verified.codeId ? verified.codeId : 'admin-trainer';
+  const isFirebaseTrainer = Boolean(
+    verified.role === 'trainer' && verified.codeId?.startsWith('fb-')
+  );
   const codeRecord =
-    verified.role === 'trainer' && verified.codeId
+    verified.role === 'trainer' && verified.codeId && !isFirebaseTrainer
       ? store.trainerCodes.find((c) => c.id === verified.codeId && c.active)
       : undefined;
 
-  if (verified.role === 'trainer' && !codeRecord) {
+  if (verified.role === 'trainer' && !isFirebaseTrainer && !codeRecord) {
     return { ok: false, status: 403, error: 'Code formateur introuvable ou désactivé.' };
   }
 
@@ -853,7 +1093,13 @@ export const upsertMyTrainerProfile = (
     codeRecord.label = displayName.slice(0, 40);
   }
   saveStore();
-  return { ok: true, profile };
+  return {
+    ok: true,
+    profile: {
+      ...profile,
+      ratingSummary: getRatingSummaryForTeacher(trainerId),
+    },
+  };
 };
 
 export const listPublicTrainerProfiles = (): TrainerProfile[] => {
@@ -866,8 +1112,459 @@ export const listPublicTrainerProfiles = (): TrainerProfile[] => {
     out.push({
       ...profile,
       formationTitle: profile.formationTitle ?? codeRec?.formationTitle ?? null,
+      ratingSummary: getRatingSummaryForTeacher(id),
     });
   }
 
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
 };
+
+const sanitizePlainText = (raw: unknown, maxLen: number): string => {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+};
+
+const toPublicStudentFormationRequest = (
+  r: StoredStudentFormationRequest
+): StudentFormationRequestRecord => ({
+  id: r.id,
+  studentName: r.studentName,
+  subject: r.subject,
+  lessonTitle: r.lessonTitle,
+  level: r.level,
+  details: r.details,
+  status: r.status,
+  supporterCount: r.supporterCount,
+  trainerName: r.trainerName ?? null,
+  trainerCodeId: r.trainerCodeId ?? null,
+  trainerNote: r.trainerNote ?? null,
+  roomCode: r.roomCode ?? null,
+  createdAt: r.createdAt,
+  updatedAt: r.updatedAt,
+});
+
+const STATUS_SORT_ORDER: Record<StudentFormationStatus, number> = {
+  pending: 0,
+  scheduled: 1,
+  completed: 2,
+};
+
+export const listStudentFormationRequests = (): StudentFormationRequestRecord[] =>
+  [...store.studentFormationRequests]
+    .sort((a, b) => {
+      const rankDiff = STATUS_SORT_ORDER[a.status] - STATUS_SORT_ORDER[b.status];
+      if (rankDiff !== 0) return rankDiff;
+      if (b.supporterCount !== a.supporterCount) return b.supporterCount - a.supporterCount;
+      return b.createdAt - a.createdAt;
+    })
+    .map(toPublicStudentFormationRequest);
+
+export const createStudentFormationRequest = (input: {
+  studentName?: unknown;
+  subject?: unknown;
+  lessonTitle?: unknown;
+  level?: unknown;
+  details?: unknown;
+  voterKey?: string;
+}):
+  | { ok: true; request: StudentFormationRequestRecord }
+  | { ok: false; status: number; error: string } => {
+  const subject = sanitizePlainText(input.subject, 50);
+  const lessonTitle = sanitizePlainText(input.lessonTitle, 90);
+  const rawName = sanitizePlainText(input.studentName, 40);
+  const studentName = rawName.length >= 2 ? rawName : 'Un élève';
+  const level = sanitizePlainText(input.level, 40);
+  const details = sanitizePlainText(input.details, 400);
+
+  if (subject.length < 2) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Indiquez la matière concernée (ex. Mathématiques, Physique…).',
+    };
+  }
+  if (lessonTitle.length < 3) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Précisez la leçon ou le thème demandé (3 caractères min., ex. Propriété de Thalès).',
+    };
+  }
+
+  if (store.studentFormationRequests.length >= 200) {
+    const completedIdx = store.studentFormationRequests.findIndex((r) => r.status === 'completed');
+    if (completedIdx !== -1) {
+      store.studentFormationRequests.splice(completedIdx, 1);
+    } else {
+      store.studentFormationRequests.shift();
+    }
+  }
+
+  const now = Date.now();
+  const voterHash = input.voterKey ? sha256Hex(input.voterKey).slice(0, 24) : '';
+  const entry: StoredStudentFormationRequest = {
+    id: `sfr-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+    studentName,
+    subject,
+    lessonTitle,
+    level,
+    details,
+    status: 'pending',
+    supporterCount: 1,
+    trainerName: null,
+    trainerCodeId: null,
+    trainerNote: null,
+    roomCode: null,
+    createdAt: now,
+    updatedAt: now,
+    voterHashes: voterHash ? [voterHash] : [],
+  };
+
+  store.studentFormationRequests.push(entry);
+  saveStore();
+  return { ok: true, request: toPublicStudentFormationRequest(entry) };
+};
+
+export const upvoteStudentFormationRequest = (
+  id: string,
+  voterKey: string
+):
+  | { ok: true; request: StudentFormationRequestRecord; alreadySupported: boolean }
+  | { ok: false; status: number; error: string } => {
+  const entry = store.studentFormationRequests.find((r) => r.id === id);
+  if (!entry) {
+    return { ok: false, status: 404, error: 'Demande de formation introuvable.' };
+  }
+  const voterHash = sha256Hex(voterKey || 'anon').slice(0, 24);
+  if (entry.voterHashes.includes(voterHash)) {
+    return {
+      ok: true,
+      request: toPublicStudentFormationRequest(entry),
+      alreadySupported: true,
+    };
+  }
+  if (entry.voterHashes.length < 500) {
+    entry.voterHashes.push(voterHash);
+  }
+  entry.supporterCount += 1;
+  entry.updatedAt = Date.now();
+  saveStore();
+  return {
+    ok: true,
+    request: toPublicStudentFormationRequest(entry),
+    alreadySupported: false,
+  };
+};
+
+export const respondToStudentFormationRequest = (
+  id: string,
+  verified: VerifiedAuthToken,
+  input: { status?: unknown; trainerNote?: unknown; roomCode?: unknown }
+):
+  | { ok: true; request: StudentFormationRequestRecord }
+  | { ok: false; status: number; error: string } => {
+  const entry = store.studentFormationRequests.find((r) => r.id === id);
+  if (!entry) {
+    return { ok: false, status: 404, error: 'Demande de formation introuvable.' };
+  }
+
+  const rawStatus = typeof input.status === 'string' ? input.status.trim() : 'scheduled';
+  const nextStatus: StudentFormationStatus =
+    rawStatus === 'pending' || rawStatus === 'completed' ? rawStatus : 'scheduled';
+
+  const trainerId =
+    verified.role === 'trainer' && verified.codeId ? verified.codeId : 'admin-trainer';
+  const codeRec =
+    verified.role === 'trainer' && verified.codeId
+      ? store.trainerCodes.find((c) => c.id === verified.codeId)
+      : undefined;
+  const profile = store.trainerProfiles[trainerId];
+  const trainerName = sanitizePlainText(
+    profile?.displayName || codeRec?.label || verified.label || 'Formateur',
+    40
+  );
+
+  const trainerNote = sanitizePlainText(input.trainerNote, 250);
+  const rawRoomCode =
+    typeof input.roomCode === 'string' ? input.roomCode.trim().toUpperCase() : '';
+  const validRoomCode = /^[A-Z0-9]{4}$/.test(rawRoomCode) ? rawRoomCode : null;
+
+  entry.status = nextStatus;
+  if (nextStatus === 'pending') {
+    entry.trainerName = null;
+    entry.trainerCodeId = null;
+    entry.trainerNote = trainerNote || null;
+    entry.roomCode = null;
+  } else {
+    entry.trainerName = trainerName || 'Formateur';
+    entry.trainerCodeId = trainerId;
+    entry.trainerNote = trainerNote || entry.trainerNote || null;
+    if (rawRoomCode === '') {
+      // Keep existing roomCode if caller did not explicitly clear or change unless specified
+      if (input.roomCode === '') entry.roomCode = null;
+    } else if (validRoomCode) {
+      entry.roomCode = validRoomCode;
+    }
+  }
+  entry.updatedAt = Date.now();
+  saveStore();
+  return { ok: true, request: toPublicStudentFormationRequest(entry) };
+};
+
+export const deleteStudentFormationRequest = (id: string): boolean => {
+  const idx = store.studentFormationRequests.findIndex((r) => r.id === id);
+  if (idx === -1) return false;
+  store.studentFormationRequests.splice(idx, 1);
+  saveStore();
+  return true;
+};
+
+let trainingSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleTrainingSave = () => {
+  if (trainingSaveTimer) return;
+  trainingSaveTimer = setTimeout(() => {
+    trainingSaveTimer = null;
+    try {
+      saveStore();
+    } catch {
+      // Ignore write error
+    }
+  }, 500);
+};
+
+const computeParticipantHash = (roomCode: string, participantId: string): string =>
+  crypto
+    .createHash('sha256')
+    .update(`${roomCode.trim().toUpperCase()}:${participantId.trim()}`)
+    .digest('hex')
+    .slice(0, 32);
+
+const attachRatingToTrainingSession = (
+  roomCode: string,
+  participantId: string,
+  rating: number,
+  comment: string
+) => {
+  const cleanRoom = roomCode.trim().toUpperCase();
+  const candidates = store.trainingSessions
+    .filter((s) => s.roomCode === cleanRoom)
+    .sort((a, b) => b.startedAt - a.startedAt);
+  for (const session of candidates) {
+    const attendee = session.attendees.find((a) => a.participantId === participantId);
+    if (attendee) {
+      attendee.rating = rating;
+      attendee.ratingComment = comment;
+      return;
+    }
+  }
+};
+
+export interface UpsertTrainingSessionInput {
+  roomCode: string;
+  courseTitle: string;
+  teacherName: string;
+  teacherCodeId: string | null;
+  isOpen: boolean;
+  startedAt: number;
+  endedAt?: number | null;
+  status: TrainingSessionStatus;
+  plannedDurationMin: number | null;
+  groups: ClassroomGroup[];
+  participants: ClassroomParticipant[];
+  submissions: StudentSubmission[];
+  messages: ClassroomMessage[];
+}
+
+export const upsertTrainingSessionFromRoom = (input: UpsertTrainingSessionInput): void => {
+  const cleanRoom = input.roomCode.trim().toUpperCase().slice(0, 12);
+  if (!cleanRoom) return;
+  const now = Date.now();
+  const startedAt = Number.isFinite(input.startedAt) ? input.startedAt : now;
+
+  let existingIdx = store.trainingSessions.findIndex(
+    (s) => s.roomCode === cleanRoom && Math.abs(s.startedAt - startedAt) < 5000
+  );
+  if (existingIdx === -1) {
+    existingIdx = store.trainingSessions.findIndex(
+      (s) => s.roomCode === cleanRoom && s.status === 'live'
+    );
+  }
+  const existingSession = existingIdx >= 0 ? store.trainingSessions[existingIdx] : null;
+  const prevAttendeeMap = new Map<string, TrainingAttendeeRecord>();
+  if (existingSession) {
+    for (const att of existingSession.attendees) {
+      prevAttendeeMap.set(att.participantId, att);
+    }
+  }
+
+  const groupMap = new Map<string, string>();
+  for (const g of input.groups) {
+    groupMap.set(g.id, g.name);
+  }
+
+  const subMap = new Map<string, StudentSubmission>();
+  for (const sub of input.submissions) {
+    subMap.set(sub.studentId, sub);
+  }
+
+  const msgQuestionsByStudent = new Map<string, string[]>();
+  for (const m of input.messages) {
+    if (m.senderRole !== 'student') continue;
+    const cleanText = sanitizePlainText(m.text, 220);
+    if (!cleanText) continue;
+    const list = msgQuestionsByStudent.get(m.senderId) || [];
+    if (!list.includes(cleanText)) {
+      list.push(cleanText);
+      msgQuestionsByStudent.set(m.senderId, list);
+    }
+  }
+
+  const attendeesMap = new Map<string, TrainingAttendeeRecord>(prevAttendeeMap);
+
+  for (const p of input.participants) {
+    if (p.role !== 'student') continue;
+    const prev = prevAttendeeMap.get(p.id);
+    const joinedAt = p.joinedAt || prev?.joinedAt || startedAt;
+    const endAnchor = input.status === 'completed' ? (input.endedAt ?? now) : now;
+    const lastSeenAt = p.connected
+      ? endAnchor
+      : Math.max(
+          p.lastSeenAt ?? 0,
+          p.screenChangedAt ?? 0,
+          prev?.lastSeenAt ?? 0,
+          joinedAt
+        );
+    const clampedLastSeen = Math.max(joinedAt, Math.min(endAnchor, lastSeenAt));
+    const durationMinutes = Math.max(
+      1,
+      Math.round((clampedLastSeen - joinedAt) / 60_000)
+    );
+
+    const mergedQuestions: string[] = [...(prev?.questions ?? [])];
+    const handHistory = Array.isArray(p.handQuestionsHistory) ? p.handQuestionsHistory : [];
+    for (const q of [...handHistory, p.handQuestion, ...(msgQuestionsByStudent.get(p.id) ?? [])]) {
+      const cleanQ = sanitizePlainText(q, 220);
+      if (cleanQ && !mergedQuestions.includes(cleanQ)) {
+        mergedQuestions.push(cleanQ);
+      }
+    }
+
+    const sub = subMap.get(p.id);
+    const submissionStatus: TrainingSubmissionStatus = sub
+      ? sub.status
+      : prev?.submissionStatus ?? 'none';
+
+    const pHash = computeParticipantHash(cleanRoom, p.id);
+    const ratingRec = store.courseRatings.find(
+      (r) => r.roomCode === cleanRoom && r.participantHash === pHash
+    );
+
+    const attendee: TrainingAttendeeRecord = {
+      participantId: p.id,
+      studentName: sanitizePlainText(p.name, 50) || prev?.studentName || 'Élève',
+      groupName: (p.groupId ? groupMap.get(p.groupId) : null) ?? sub?.groupName ?? prev?.groupName ?? null,
+      joinedAt,
+      lastSeenAt: clampedLastSeen,
+      durationMinutes,
+      presenceConfirmed: Boolean(p.lastPresenceAckAt || prev?.presenceConfirmed),
+      lastPresenceAckAt: p.lastPresenceAckAt ?? prev?.lastPresenceAckAt ?? null,
+      screenAwayCount: Math.max(p.screenAwayCount ?? 0, prev?.screenAwayCount ?? 0),
+      handRaisedCount: Math.max(
+        p.handRaisedCount ?? (p.handRaised ? 1 : 0),
+        prev?.handRaisedCount ?? 0
+      ),
+      questions: mergedQuestions.slice(0, 15),
+      spokeInClass: Boolean(p.spokeInClass || p.micActive || prev?.spokeInClass),
+      submittedCopy: Boolean(sub || prev?.submittedCopy),
+      submissionStatus,
+      grade: sub ? sanitizePlainText(sub.grade, 32) : prev?.grade ?? '',
+      remark: sub ? sanitizePlainText(sub.remark, 500) : prev?.remark ?? '',
+      rating: ratingRec ? ratingRec.rating : prev?.rating ?? null,
+      ratingComment: ratingRec ? ratingRec.comment : prev?.ratingComment ?? '',
+    };
+    attendeesMap.set(p.id, attendee);
+  }
+
+  const record: TrainingSessionRecord = {
+    roomCode: cleanRoom,
+    courseTitle: sanitizePlainText(input.courseTitle, 80) || 'Calcul littéral',
+    teacherName: sanitizePlainText(input.teacherName, 40) || 'Formateur',
+    teacherCodeId: input.teacherCodeId ?? existingSession?.teacherCodeId ?? null,
+    isOpen: Boolean(input.isOpen),
+    startedAt: existingSession?.startedAt ?? startedAt,
+    endedAt:
+      input.status === 'completed'
+        ? (input.endedAt ?? existingSession?.endedAt ?? now)
+        : null,
+    status: input.status,
+    plannedDurationMin: input.plannedDurationMin ?? null,
+    attendees: Array.from(attendeesMap.values())
+      .sort((a, b) => a.joinedAt - b.joinedAt)
+      .slice(0, 100),
+  };
+
+  if (existingIdx >= 0) {
+    store.trainingSessions[existingIdx] = record;
+  } else {
+    store.trainingSessions.push(record);
+    if (store.trainingSessions.length > 200) {
+      const oldestCompletedIdx = store.trainingSessions.findIndex((s) => s.status === 'completed');
+      if (oldestCompletedIdx >= 0) {
+        store.trainingSessions.splice(oldestCompletedIdx, 1);
+      } else {
+        store.trainingSessions.shift();
+      }
+    }
+  }
+
+  if (input.status === 'completed') {
+    if (trainingSaveTimer) {
+      clearTimeout(trainingSaveTimer);
+      trainingSaveTimer = null;
+    }
+    try {
+      saveStore();
+    } catch {
+      // Ignore write error
+    }
+  } else {
+    scheduleTrainingSave();
+  }
+};
+
+export const listTrainingSessionsForAdmin = (): TrainingSessionRecord[] =>
+  [...store.trainingSessions].sort((a, b) => b.startedAt - a.startedAt);
+
+export const listTrainingSessionsForTrainer = (
+  verified: VerifiedAuthToken
+): TrainingSessionRecord[] => {
+  if (verified.role === 'admin') {
+    return listTrainingSessionsForAdmin();
+  }
+  const targetId = verified.codeId || null;
+  if (!targetId) return [];
+  return store.trainingSessions
+    .filter((s) => s.teacherCodeId === targetId)
+    .sort((a, b) => b.startedAt - a.startedAt);
+};
+
+export const deleteTrainingSession = (roomCode: string, startedAt?: number): boolean => {
+  const cleanRoom = roomCode.trim().toUpperCase();
+  const idx = store.trainingSessions.findIndex((s) => {
+    if (s.roomCode !== cleanRoom) return false;
+    if (typeof startedAt === 'number' && Number.isFinite(startedAt)) {
+      return Math.abs(s.startedAt - startedAt) < 5000;
+    }
+    return true;
+  });
+  if (idx === -1) return false;
+  store.trainingSessions.splice(idx, 1);
+  saveStore();
+  return true;
+};
+
+

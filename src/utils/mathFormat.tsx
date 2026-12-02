@@ -1,6 +1,65 @@
 import React from 'react';
 
 /**
+ * Distingue typographiquement la variable mathématique 'x' (italique serif courbé)
+ * du signe de multiplication '×' (droit sans empattement) pour éviter toute confusion visuelle.
+ */
+const renderMathTextSpan = (text: string, keyPrefix: string): React.ReactNode => {
+  if (!text || (!text.includes('x') && !text.includes('×'))) {
+    return text;
+  }
+
+  const parts: React.ReactNode[] = [];
+  // Variable 'x' isolée (hors mots alphabétiques) ou signe '×'
+  const tokenRe = /((?<![A-Za-zÀ-ÿ])x(?![A-Za-zÀ-ÿ])|×)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(
+        <React.Fragment key={`${keyPrefix}-p-${lastIndex}`}>
+          {text.slice(lastIndex, match.index)}
+        </React.Fragment>
+      );
+    }
+    const token = match[1];
+    if (token === 'x') {
+      parts.push(
+        <span
+          key={`${keyPrefix}-x-${match.index}`}
+          style={{ fontFamily: 'Georgia, "Times New Roman", serif', fontStyle: 'italic' }}
+          className="font-semibold px-[0.04em]"
+        >
+          x
+        </span>
+      );
+    } else {
+      parts.push(
+        <span
+          key={`${keyPrefix}-mul-${match.index}`}
+          style={{ fontStyle: 'normal' }}
+          className="font-sans px-[0.04em]"
+        >
+          ×
+        </span>
+      );
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    parts.push(
+      <React.Fragment key={`${keyPrefix}-pe-${lastIndex}`}>
+        {text.slice(lastIndex)}
+      </React.Fragment>
+    );
+  }
+
+  return parts.length > 0 ? parts : text;
+};
+
+/**
  * Renders exponents via ^{exp} or ^char (e.g., a^{m+n}, x^2, a^{-n})
  */
 const renderExponents = (expr: string, keyPrefix: string): React.ReactNode => {
@@ -13,7 +72,7 @@ const renderExponents = (expr: string, keyPrefix: string): React.ReactNode => {
     if (match.index > lastIndex) {
       parts.push(
         <React.Fragment key={`${keyPrefix}-t-${lastIndex}`}>
-          {expr.slice(lastIndex, match.index)}
+          {renderMathTextSpan(expr.slice(lastIndex, match.index), `${keyPrefix}-mt-${lastIndex}`)}
         </React.Fragment>
       );
     }
@@ -26,7 +85,7 @@ const renderExponents = (expr: string, keyPrefix: string): React.ReactNode => {
         key={`${keyPrefix}-e-${match.index}`}
         className="text-[0.68em] font-semibold -top-[0.42em] relative ml-[0.5px]"
       >
-        {cleanExp}
+        {renderMathTextSpan(cleanExp, `${keyPrefix}-me-${match.index}`)}
       </sup>
     );
     lastIndex = regex.lastIndex;
@@ -35,12 +94,12 @@ const renderExponents = (expr: string, keyPrefix: string): React.ReactNode => {
   if (lastIndex < expr.length) {
     parts.push(
       <React.Fragment key={`${keyPrefix}-end`}>
-        {expr.slice(lastIndex)}
+        {renderMathTextSpan(expr.slice(lastIndex), `${keyPrefix}-mend`)}
       </React.Fragment>
     );
   }
 
-  return parts.length > 0 ? parts : expr;
+  return parts.length > 0 ? parts : renderMathTextSpan(expr, `${keyPrefix}-mraw`);
 };
 
 /**

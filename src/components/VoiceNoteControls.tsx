@@ -66,6 +66,12 @@ export const VoiceNoteControls: React.FC<VoiceNoteTriggerProps> = ({
             <span className="font-mono tabular-nums">
               {formatSec(elapsedSec)} / {formatSec(maxDurationSec)}
             </span>
+            <span
+              title="Filtre studio actif : passe-haut, anti-boue, présence vocale, dé-esseur et compresseur dynamique"
+              className="text-[9px] uppercase tracking-wider font-extrabold text-[#38BDF8] bg-[#0369A1]/40 border border-[#38BDF8]/40 px-1.5 py-0.5 rounded"
+            >
+              Podcast HD
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <button

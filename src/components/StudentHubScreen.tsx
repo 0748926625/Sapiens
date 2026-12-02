@@ -8,6 +8,7 @@ import {
   ChevronDown,
   GraduationCap,
   Hourglass,
+  Lightbulb,
   Menu,
   ShieldCheck,
   WifiOff,
@@ -24,22 +25,26 @@ import { apiUrl } from '../utils/serverUrl';
 
 interface StudentHubScreenProps {
   isOnline: boolean;
+  openFormationRequestsCount?: number;
   onSelectPractice: () => void;
   onSelectCourse: () => void;
   onBackToPortal: () => void;
   onOpenMemo: () => void;
   onOpenAdmin: () => void;
   onOpenTrainerProfiles: (trainerId?: string | null) => void;
+  onOpenFormationRequests: () => void;
 }
 
 export function StudentHubScreen({
   isOnline,
+  openFormationRequestsCount = 0,
   onSelectPractice,
   onSelectCourse,
   onBackToPortal,
   onOpenMemo,
   onOpenAdmin,
   onOpenTrainerProfiles,
+  onOpenFormationRequests,
 }: StudentHubScreenProps) {
   const [openCourses, setOpenCourses] = useState<OpenClassroomSummary[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -205,39 +210,6 @@ export function StudentHubScreen({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
-            {/* S'exercer */}
-            <div className="rounded-2xl bg-gradient-to-br from-[#131E36] to-[#0E1629] border border-[#2A3B5E] hover:border-[#38BDF8]/60 p-6 sm:p-7 flex flex-col justify-between gap-6 shadow-xl shadow-black/25 transition-colors">
-              <div className="space-y-4">
-                <div className="w-14 h-14 rounded-2xl bg-[#0C4A6E]/80 border border-[#38BDF8]/40 flex items-center justify-center">
-                  <Calculator className="w-7 h-7 text-[#38BDF8]" />
-                </div>
-
-                <div className="space-y-2">
-                  <h2 className="text-2xl font-display font-bold text-[#F8FAFC]">
-                    S&apos;exercer
-                  </h2>
-                  <p className="text-sm text-[#CBD5E1] leading-relaxed">
-                    Entraînez-vous à votre rythme sur les niveaux progressifs ou lancez un duel en temps réel.
-                  </p>
-                </div>
-
-                <ul className="space-y-1.5 text-xs text-[#94A3B8]">
-                  <li>Parcours Solo progressif (8 niveaux)</li>
-                  <li>Défis et Duels multijoueurs</li>
-                  <li>Mémo des formules et astuces</li>
-                </ul>
-              </div>
-
-              <button
-                type="button"
-                onClick={onSelectPractice}
-                className="w-full min-h-[60px] px-6 py-4 rounded-2xl bg-gradient-to-r from-[#0284C7] to-[#2563EB] hover:from-[#0EA5E9] hover:to-[#3B82F6] text-white text-lg font-bold shadow-lg shadow-[#0284C7]/25 inline-flex items-center justify-center gap-2.5 transition-all whitespace-nowrap cursor-pointer"
-              >
-                <span>S&apos;exercer</span>
-                <ArrowRight className="w-5 h-5" />
-              </button>
-            </div>
-
             {/* Suivre un cours */}
             <div className="rounded-2xl bg-gradient-to-br from-[#191636] to-[#0E1426] border border-[#3B2E6E] hover:border-[#A78BFA]/70 p-6 sm:p-7 flex flex-col justify-between gap-6 shadow-xl shadow-black/25 transition-colors">
               <div className="space-y-4">
@@ -324,6 +296,71 @@ export function StudentHubScreen({
                 <ArrowRight className="w-5 h-5" />
               </button>
             </div>
+
+            {/* S'exercer */}
+            <div className="rounded-2xl bg-gradient-to-br from-[#131E36] to-[#0E1629] border border-[#2A3B5E] hover:border-[#38BDF8]/60 p-6 sm:p-7 flex flex-col justify-between gap-6 shadow-xl shadow-black/25 transition-colors">
+              <div className="space-y-4">
+                <div className="w-14 h-14 rounded-2xl bg-[#0C4A6E]/80 border border-[#38BDF8]/40 flex items-center justify-center">
+                  <Calculator className="w-7 h-7 text-[#38BDF8]" />
+                </div>
+
+                <div className="space-y-2">
+                  <h2 className="text-2xl font-display font-bold text-[#F8FAFC]">
+                    S&apos;exercer
+                  </h2>
+                  <p className="text-sm text-[#CBD5E1] leading-relaxed">
+                    Entraînez-vous à votre rythme sur les niveaux progressifs ou lancez un duel en temps réel.
+                  </p>
+                </div>
+
+                <ul className="space-y-1.5 text-xs text-[#94A3B8]">
+                  <li>Parcours Solo progressif (8 niveaux)</li>
+                  <li>Défis et Duels multijoueurs</li>
+                  <li>Mémo des formules et astuces</li>
+                </ul>
+              </div>
+
+              <button
+                type="button"
+                onClick={onSelectPractice}
+                className="w-full min-h-[60px] px-6 py-4 rounded-2xl bg-gradient-to-r from-[#0284C7] to-[#2563EB] hover:from-[#0EA5E9] hover:to-[#3B82F6] text-white text-lg font-bold shadow-lg shadow-[#0284C7]/25 inline-flex items-center justify-center gap-2.5 transition-all whitespace-nowrap cursor-pointer"
+              >
+                <span>S&apos;exercer</span>
+                <ArrowRight className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Student Formation Requests Callout */}
+          <div className="rounded-2xl bg-[#131C31]/90 border border-[#26334D] hover:border-[#38BDF8]/55 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg shadow-black/20 transition-colors">
+            <div className="flex items-start gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-[#0C4A6E]/80 border border-[#38BDF8]/40 flex items-center justify-center shrink-0">
+                <Lightbulb className="w-5 h-5 text-[#38BDF8]" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-display font-bold text-[#F8FAFC]">
+                    Demander une formation sur une leçon
+                  </h2>
+                  {openFormationRequestsCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-[#0C4A6E] border border-[#38BDF8]/40 text-[11px] font-bold text-[#BAE6FD] tabular-nums">
+                      {openFormationRequestsCount} en attente
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm text-[#94A3B8] leading-relaxed">
+                  Un chapitre à revoir (ex. Mathématiques : propriété de Thalès) ? Proposez une séance aux formateurs ou soutenez les demandes des autres élèves.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenFormationRequests}
+              className="shrink-0 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <span>Demander une formation</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
           </div>
         </div>
       </main>
